@@ -618,6 +618,18 @@ class FSDPEngine(BaseEngine):
         else:
             return torch.distributed.group.WORLD
 
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        reshard = bool(getattr(self.engine_config, "reshard_after_forward", True))
+        defer_sync = bool(getattr(self.engine_config, "use_no_sync_for_gradient_accumulation", True))
+        if not forward_only and not defer_sync:
+            return torch.distributed.group.WORLD
+        if not reshard:
+            return None
+        mesh = getattr(self, "device_mesh", None)
+        if mesh is not None and "fsdp" in mesh.mesh_dim_names and mesh["fsdp"].size() > 1:
+            return mesh.get_group(mesh_dim="fsdp")
+        return None
+
     def get_model_parallel_group(self):
         raise NotImplementedError
 
@@ -682,6 +694,11 @@ class FSDPEngine(BaseEngine):
         else:
             yield
 
+    def get_phase_packing_specs(self, *, enable_routing_replay=False):
+        # Also used by FSDP-Turbo: _process_cp_config sets this to the actual
+        # full CP group size, not the original verl Ulysses setting.
+        return self._build_phase_packing_specs(sp_size=self.ulysses_sequence_parallel_size)
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -696,7 +713,10 @@ class FSDPEngine(BaseEngine):
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data,
+            dp_group=self.get_data_parallel_group(),
+            same_micro_num_in_dp=True,
+            hidden_size=self.get_model_hidden_size(),
         )
 
         output_lst = []

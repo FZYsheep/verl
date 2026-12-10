@@ -15,7 +15,9 @@
 import inspect
 import logging
 import os
+from dataclasses import replace
 from functools import partial
+from math import lcm
 from typing import Any, Callable, ContextManager, Iterator
 
 import torch
@@ -23,7 +25,9 @@ import torch.distributed
 from megatron.core import parallel_state as mpu
 from megatron.core.package_info import __version__
 from megatron.core.pipeline_parallel import get_forward_backward_func
+from megatron.core.transformer.moe.router import TopKRouter
 from omegaconf import OmegaConf
+from packaging.version import Version
 from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
@@ -32,6 +36,7 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.phase_packing import PhasePackingSpec, check_num_rows
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
@@ -39,6 +44,7 @@ from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
     RouterReplayAction,
     apply_router_replay_patch,
+    patched_routing,
 )
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
@@ -113,6 +119,85 @@ def _validate_dcp_world_size(dpcp_size: int) -> None:
         )
 
 
+def _configured_vp_size(config):
+    """As in MCore's CLI, a single model chunk must select the non-interleaved scheduler."""
+    overrides = getattr(config, "override_transformer_config", None) or {}
+    vp = overrides.get("virtual_pipeline_model_parallel_size", config.virtual_pipeline_model_parallel_size)
+    if vp is not None and (type(vp) is not int or vp < 1):
+        raise ValueError(f"invalid virtual_pipeline_model_parallel_size={vp!r}")
+    return None if vp == 1 else vp
+
+
+def _schedule_impl(schedule):
+    """Identify the executing function, not the name copied onto it by functools.wraps."""
+    namespace = getattr(schedule, "__globals__", {})
+    code = getattr(schedule, "__code__", None)
+    if namespace.get("__name__") == "mindspeed.core.pipeline_parallel.defer_p2p_send_wait":
+        # This specific wrapper only changes the lifetime of pending sends, even in forward-only mode.
+        factory = namespace.get("forward_backward_pipelining_with_interleaving_wrapper")
+        if code is not None and code in getattr(getattr(factory, "__code__", None), "co_consts", ()):
+            return _schedule_impl(schedule.__wrapped__)
+    return namespace.get("__name__"), getattr(code, "co_name", None)
+
+
+def _routed_pp_layer_splits(config, pp_size, vp_size):
+    """Resolve absolute routed decoder IDs using MCore's initialized PP partition.
+
+    Older MCore partition helpers can only answer for the calling PP rank. Do
+    not extrapolate that answer across ranks (especially for custom layouts).
+    """
+    num_layers = getattr(config, "num_layers", None)
+    if not getattr(config, "num_moe_experts", None) or type(num_layers) is not int or num_layers <= 0:
+        return None
+    freq = getattr(config, "moe_layer_freq", None)
+    if type(freq) is int and freq > 0:
+        routed = set(range(0, num_layers, freq))
+    elif isinstance(freq, list | tuple) and len(freq) == num_layers and all(f in (0, 1) for f in freq):
+        routed = {i for i, flag in enumerate(freq) if flag}
+    else:
+        return None
+    if pp_size == 1:
+        return (tuple(sorted(routed)),)
+
+    layout = getattr(config, "pipeline_model_parallel_layout", None)
+    stage_ids = [[] for _ in range(pp_size)]
+    try:
+        if layout is None:
+            from megatron.core.transformer.transformer_block import get_num_layers_to_build
+            from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+
+        for pp_rank, ids in enumerate(stage_ids):
+            for vp_stage in range(vp_size or 1):
+                kwargs = dict(pp_rank=pp_rank, vp_stage=vp_stage if vp_size else None)
+                if layout is not None:
+                    # The general offset/count wrappers in some MCore releases
+                    # omit pp_rank when delegating to a custom layout.
+                    ids.extend(layout.get_layer_id_list(**kwargs))
+                else:
+                    start = get_transformer_layer_offset(config, **kwargs)
+                    count = get_num_layers_to_build(config, **kwargs)
+                    ids.extend(range(start, start + count))
+    except (ImportError, AttributeError, TypeError, ValueError, AssertionError, IndexError, NotImplementedError):
+        return None
+    if sorted(i for ids in stage_ids for i in ids) != list(range(num_layers)):
+        return None
+    return tuple(tuple(i for i in ids if i in routed) for ids in stage_ids)
+
+
+def _local_decoder_routers(chunks):
+    """Absolute routed IDs and replay bindings, including routers on non-replay reference models."""
+    routers = {}
+    for chunk in unwrap_model(chunks):
+        # Match the scope of iter_model_routers (MTP routers reuse decoder IDs).
+        for module in getattr(chunk, "decoder", chunk).modules():
+            if isinstance(module, TopKRouter):
+                number = getattr(module, "layer_number", None)
+                if type(number) is not int or number < 1 or number - 1 in routers:
+                    return None
+                routers[number - 1] = getattr(module, "router_replay", None) is not None
+    return routers
+
+
 def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None, batch=None) -> None:
     """Validate DCP capabilities as model, transformer, and batch state become available."""
     if not engine_config.dynamic_context_parallel:
@@ -123,7 +208,7 @@ def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None,
         raise NotImplementedError("Dynamic CP currently supports language models only")
     if hasattr(model_config.hf_config, "vision_config"):
         raise NotImplementedError("Dynamic CP does not support multimodal models")
-    if engine_config.virtual_pipeline_model_parallel_size not in (None, 1):
+    if _configured_vp_size(engine_config) is not None:
         raise NotImplementedError("Dynamic CP does not support virtual pipeline parallelism")
 
     if tf_config is not None:
@@ -257,10 +342,19 @@ class MegatronEngine(BaseEngine):
 
     def _init_device_mesh(self):
         # TODO: set different parallelism for actor, critic, ref
+        pp_size = self.engine_config.pipeline_model_parallel_size
+        vp_size = _configured_vp_size(self.engine_config)
+        overrides = self.engine_config.override_transformer_config or {}
+        if overrides.get("pipeline_model_parallel_size", pp_size) != pp_size:
+            # The trainer also uses the top-level physical PP to size its DP mesh.
+            raise ValueError("override_transformer_config.pipeline_model_parallel_size disagrees with engine topology")
         if self.engine_config.dynamic_context_parallel:
             get_megatron_dynamic_cp_scheduler_cls()
 
         if mpu.is_initialized():
+            mesh = (mpu.get_pipeline_model_parallel_world_size(), mpu.get_virtual_pipeline_model_parallel_world_size())
+            if mesh != (pp_size, vp_size):
+                raise ValueError(f"requested PP/VPP {(pp_size, vp_size)} disagrees with initialized mesh {mesh}")
             if self.engine_config.dynamic_context_parallel:
                 dpcp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
                 _validate_dcp_world_size(dpcp_size)
@@ -289,8 +383,8 @@ class MegatronEngine(BaseEngine):
 
         mpu.initialize_model_parallel(
             tensor_model_parallel_size=self.engine_config.tensor_model_parallel_size,
-            pipeline_model_parallel_size=self.engine_config.pipeline_model_parallel_size,
-            virtual_pipeline_model_parallel_size=self.engine_config.virtual_pipeline_model_parallel_size,
+            pipeline_model_parallel_size=pp_size,
+            virtual_pipeline_model_parallel_size=vp_size,
             use_sharp=False,
             context_parallel_size=self.engine_config.context_parallel_size,
             expert_model_parallel_size=self.engine_config.expert_model_parallel_size,
@@ -312,6 +406,7 @@ class MegatronEngine(BaseEngine):
         self.dtype = PrecisionType.to_dtype(self.param_dtype)
 
         override_transformer_config = mapping_string_to_attn_backend({**self.engine_config.override_transformer_config})
+        vp_size = _configured_vp_size(self.engine_config)
         if self._real_nvfp4_enabled:
             from verl.workers.engine.megatron.utils.real_nvfp4.megatron import apply_real_nvfp4_overrides
 
@@ -319,7 +414,7 @@ class MegatronEngine(BaseEngine):
                 override_transformer_config,
                 self.model_config.hf_config,
                 pipeline_size=self.engine_config.pipeline_model_parallel_size,
-                virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
+                virtual_pipeline_size=vp_size,
             )
         if self.is_value_model:
             # A value head cannot share weights with the vocabulary embedding. Force the HF
@@ -359,26 +454,22 @@ class MegatronEngine(BaseEngine):
         # Match verl implementation (need variable_seq_lengths)
         from megatron.core.transformer.enums import AttnBackend
 
-        virtual_pipeline_model_parallel_size = self.engine_config.virtual_pipeline_model_parallel_size
         provider_overrides = {
             "tensor_model_parallel_size": self.engine_config.tensor_model_parallel_size,
             "pipeline_model_parallel_size": self.engine_config.pipeline_model_parallel_size,
             "expert_model_parallel_size": self.engine_config.expert_model_parallel_size,
             "expert_tensor_parallel_size": self.engine_config.expert_tensor_parallel_size,
-            "virtual_pipeline_model_parallel_size": virtual_pipeline_model_parallel_size,
             "context_parallel_size": self.engine_config.context_parallel_size,
             "sequence_parallel": self.engine_config.sequence_parallel,
-            "overlap_p2p_comm": (
-                virtual_pipeline_model_parallel_size is not None and virtual_pipeline_model_parallel_size > 1
-            ),
+            "overlap_p2p_comm": vp_size is not None,
             "batch_p2p_comm": False,
             "variable_seq_lengths": True,
             "attention_backend": AttnBackend.flash,
             "moe_token_dispatcher_type": "alltoall",
             "moe_router_load_balancing_type": "none",
         }
-        for key, value in override_transformer_config.items():
-            provider_overrides[key] = value
+        provider_overrides.update(override_transformer_config)
+        provider_overrides["virtual_pipeline_model_parallel_size"] = vp_size  # normalize after all overrides
         # Value head can't tie embeddings (see the value-model note above). Apply it on
         # the provider here rather than via override_transformer_config.
         if self.is_value_model and hasattr(provider, "share_embeddings_and_output_weights"):
@@ -413,6 +504,8 @@ class MegatronEngine(BaseEngine):
                 setattr(provider, name, value)
             if hasattr(provider, "finalize"):
                 provider.finalize()
+        if provider.virtual_pipeline_model_parallel_size != vp_size:
+            raise ValueError("provider pipeline layout inferred a VPP size different from the initialized mesh")
         self.provider = provider
         self.bridge = bridge
 
@@ -788,8 +881,147 @@ class MegatronEngine(BaseEngine):
     def get_model_parallel_group(self):
         return mpu.get_model_parallel_group()
 
+    def _pipeline_row_limits(self, schedule=None, *, publish=False):
+        """Only certify native scheduling. Legacy splitting for replacements is best effort."""
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        vp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
+        if type(pp_size) is not int or pp_size < 1:
+            raise ValueError(f"invalid {pp_size=}")
+        cfg = self.tf_config
+        if (
+            getattr(cfg, "pipeline_model_parallel_size", pp_size) != pp_size
+            or getattr(cfg, "virtual_pipeline_model_parallel_size", vp_size) != vp_size
+        ):
+            raise ValueError("model PP/VPP layout disagrees with the initialized pipeline mesh")
+        if vp_size is not None and (pp_size == 1 or type(vp_size) is not int or vp_size < 2):
+            raise ValueError(f"invalid interleaved schedule: {pp_size=}, {vp_size=}")
+        if vp_size is not None:
+            expected = "forward_backward_pipelining_with_interleaving"
+        elif pp_size > 1:
+            expected = "forward_backward_pipelining_without_interleaving"
+        else:
+            expected = "forward_backward_no_pipelining"
+        impl = _schedule_impl(schedule if schedule is not None else get_forward_backward_func())
+        group = getattr(cfg, "microbatch_group_size_per_vp_stage", None)
+        if impl != ("megatron.core.pipeline_parallel.schedules", expected):
+            if publish:
+                return None
+            if vp_size is None:
+                return dict(pp_size=pp_size)  # Original non-VPP splitter; the replacement owns its schedule.
+            if impl in (
+                ("mindspeed.core.pipeline_parallel.ripipe_schedules", "forward_backward_ripipe_pipelining"),
+                ("mindspeed.core.pipeline_parallel.multiparameter_schedules", expected),
+            ):
+                # Both index chunks in groups of physical PP regardless of the MCore config's G.
+                return dict(pp_size=pp_size, vpp_group_size=pp_size, num_batches_divided_by=pp_size)
+            # Do not advertise tail support or assume G subsumes PP (e.g. PP4/G6).
+            divisor = lcm(pp_size, group) if type(group) is int and group > 0 else pp_size
+            return dict(pp_size=pp_size, num_batches_divided_by=divisor)
+
+        overlap = getattr(cfg, "overlap_p2p_comm", False)
+        batched = getattr(cfg, "batch_p2p_comm", False)
+        if getattr(cfg, "overlap_p2p_comm_warmup_flush", False) and (not overlap or batched):
+            raise ValueError("overlap_p2p_comm_warmup_flush requires unbatched P2P overlap")
+        if vp_size is None:
+            if pp_size > 1 and (overlap or getattr(cfg, "overlap_moe_expert_parallel_comm", False)):
+                raise ValueError("pipeline P2P/EP overlap requires an interleaved schedule")
+            return dict(pp_size=pp_size)
+        if overlap and batched:
+            raise ValueError("overlap_p2p_comm and batch_p2p_comm are incompatible")
+        if pp_size == 2 and not overlap:
+            # MCore CLI topology guard, not a row divisor: both neighbours are the same peer for PP2.
+            raise ValueError("PP=2 with an interleaved schedule requires overlap_p2p_comm")
+        if Version(__version__) < Version("0.10.0"):
+            # This describes the older scheduler's row contract, not full old-library compatibility.
+            return dict(pp_size=pp_size, vpp_group_size=pp_size, num_batches_divided_by=pp_size)
+        if type(group) is not int or group < pp_size:
+            raise ValueError(f"expected a finalized microbatch_group_size_per_vp_stage >= {pp_size}, got {group!r}")
+        return dict(pp_size=pp_size, vpp_group_size=group, num_batches_divided_by=1)
+
+    def _packing_model_metadata(self):
+        _, _, cost = super()._packing_model_metadata()
+        cfg = self.tf_config  # Includes provider overrides resolved during model construction.
+        if cost is not None:
+            fields = {
+                "num_layers": "num_layers",
+                "hidden_size": "hidden_size",
+                "num_attention_heads": "num_attention_heads",
+                "num_key_value_heads": "num_query_groups",
+                "head_dim": "kv_channels",
+                "intermediate_size": "ffn_hidden_size",
+                "moe_intermediate_size": "moe_ffn_hidden_size",
+            }
+            cost = replace(
+                cost,
+                **{k: v for k, attr in fields.items() if type(v := getattr(cfg, attr, None)) is int and v > 0},
+            )
+        return cfg.num_layers, getattr(cfg, "num_moe_experts", None), cost
+
+    def get_phase_packing_specs(self, *, enable_routing_replay=False):
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        vp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
+        unsupported = PhasePackingSpec(pp_size=pp_size)
+        try:
+            # MindSpeed may select a different function with gradients enabled. Do not promise
+            # one plan across modes on the strength of the selector's reset-time result alone.
+            with torch.no_grad():
+                row_limits = self._pipeline_row_limits(publish=True)
+            with torch.enable_grad():
+                if row_limits is None or self._pipeline_row_limits(publish=True) != row_limits:
+                    return unsupported, unsupported
+        except ValueError as exc:
+            logger.warning("Cannot publish a Megatron packing contract: %s", exc)
+            return unsupported, unsupported
+        dynamic_cp = self.engine_config.dynamic_context_parallel or getattr(
+            self.tf_config, "dynamic_context_parallel", False
+        )
+        splits = _routed_pp_layer_splits(self.tf_config, pp_size, vp_size)
+        replay_r3 = (
+            enable_routing_replay
+            and self.enable_routing_replay
+            and self.engine_config.router_replay.mode == "R3"
+            and bool(getattr(self.tf_config, "num_moe_experts", None))
+            and (splits is None or any(splits))
+            # Native fused top-k bypasses replay; verl's legacy replacement
+            # implements replay top-k in Python even with the fusion flag set.
+            and (not getattr(self.tf_config, "moe_router_fusion", False) or TopKRouter.routing is patched_routing)
+            # The hash-router extension records hash choices but doesn't replace them.
+            and not getattr(self.tf_config, "moe_n_hash_layers", 0)
+            and getattr(self.tf_config, "moe_router_load_balancing_type", None) != "sinkhorn"
+        )
+        if splits is not None or replay_r3:
+            local = _local_decoder_routers(self.module)
+            expected = splits[mpu.get_pipeline_model_parallel_rank()] if splits is not None else None
+            if local is None or (expected is not None and set(local) != set(expected)):
+                splits, replay_r3 = None, False
+            else:
+                replay_r3 = replay_r3 and all(local.values()) and (bool(local) or splits is not None)
+        return self._build_phase_packing_specs(
+            sp_size=self.engine_config.context_parallel_size,
+            **row_limits,
+            supported=not dynamic_cp and not self.has_micro_step_eplb(),
+            replay_r3=replay_r3,
+            pp_layer_splits=splits,
+            known_no_extra_sync=not getattr(self.engine_config, "use_megatron_fsdp", False),
+        )
+
     def get_context_parallel_group(self):
         return mpu.get_context_parallel_group()
+
+    def get_expert_parallel_size(self) -> int:
+        return mpu.get_expert_model_parallel_world_size()
+
+    def get_expert_parallel_group(self):
+        return mpu.get_expert_model_parallel_group()
+
+    def has_micro_step_eplb(self) -> bool:
+        overrides = getattr(self.engine_config, "override_transformer_config", None) or {}
+        return bool(
+            overrides.get("moe_micro_step_eplb", False)
+            or overrides.get("enable_micro_step_eplb", False)
+            or getattr(self.tf_config, "moe_micro_step_eplb", False)
+            or getattr(self.tf_config, "enable_micro_step_eplb", False)
+        )
 
     def save_checkpoint(
         self,
@@ -892,11 +1124,8 @@ class MegatronEngine(BaseEngine):
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
 
-        vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
-        if vpp_size is not None and vpp_size > 1:
-            num_batches_divided_by = self.tf_config.microbatch_group_size_per_vp_stage
-        else:
-            num_batches_divided_by = None
+        forward_backward_func = get_forward_backward_func()
+        row_limits = self._pipeline_row_limits(forward_backward_func)
 
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
@@ -928,19 +1157,14 @@ class MegatronEngine(BaseEngine):
             micro_batches, indices = prepare_micro_batches(
                 data=data,
                 dp_group=self.get_data_parallel_group(),
-                num_batches_divided_by=num_batches_divided_by,
                 same_micro_num_in_dp=True,
-                min_num_micro_batch=None,
-            )
-
-        if num_batches_divided_by is not None:
-            assert len(micro_batches) % num_batches_divided_by == 0, (
-                f"micro_batches {micro_batches} must be divisible by num_batches_divided_by "
-                f"{num_batches_divided_by} for megatron backend"
+                hidden_size=self.get_model_hidden_size(),
+                **row_limits,
             )
 
         # compute input shapes for pp stages
         n_micro_batch = len(micro_batches)
+        check_num_rows(n_micro_batch, **row_limits)
 
         enable_routing_replay = tu.get_non_tensor_data(data, key="enable_routing_replay", default=False)
         record_r2_routes = (
@@ -953,8 +1177,6 @@ class MegatronEngine(BaseEngine):
         for micro_batch in micro_batches:
             tu.assign_non_tensor(micro_batch, num_micro_batch=n_micro_batch)
             tu.assign_non_tensor(micro_batch, record_r2_routes=record_r2_routes)
-
-        forward_backward_func = get_forward_backward_func()
 
         postprocess_micro_batch_func = partial(
             self.postprocess_micro_batch_func,
@@ -1008,7 +1230,11 @@ class MegatronEngine(BaseEngine):
             if self.tf_config.virtual_pipeline_model_parallel_size is not None:
                 # config = self.actor_module[0].module.module.config
                 vp_size = len(self.module)
-                microbatch_group_size_per_vp_stage = self.tf_config.microbatch_group_size_per_vp_stage
+                microbatch_group_size_per_vp_stage = (
+                    row_limits.get("vpp_group_size")
+                    or getattr(self.tf_config, "microbatch_group_size_per_vp_stage", None)
+                    or row_limits["pp_size"]
+                )
                 bs = n_micro_batch
                 topk_idx_td = reorder_and_merge_vpp_layers(
                     self.mini_layer_topk_idx_list, bs, vp_size, microbatch_group_size_per_vp_stage

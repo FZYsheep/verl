@@ -1229,16 +1229,53 @@ class BatchData:
 
     # ---- operations ----------------------------------------------------------
 
+    DP_CHUNK_SIZES_KEY = "_dp_chunk_sizes"
+    DP_RANK_EXTRA_INFO_KEY = "_dp_rank_extra_info"
+
     def chunk(self, chunks: int):
         """Split the wrapped data into *chunks* pieces along the batch dim.
+
+        Supports optional ragged DP splitting when ``extra_info`` (or TensorDict non-tensor
+        metadata) provides ``_dp_chunk_sizes`` (length ``chunks``, summing to batch size)
+        and/or per-DP-rank metadata ``_dp_rank_extra_info`` (length ``chunks``).
 
         Returns a tuple/list of the **original data types** (not BatchData).
         """
         data = self._data
         if isinstance(data, TensorDict):
-            from verl.utils.tensor.tensordict_utils import chunk_tensordict
+            from verl.utils.tensor import tensordict_utils as tu
 
-            raw_chunks = chunk_tensordict(data, chunks)
+            dp_chunk_sizes = tu.get_non_tensor_data(data=data, key=self.DP_CHUNK_SIZES_KEY, default=None)
+            dp_rank_extra_info = tu.get_non_tensor_data(data=data, key=self.DP_RANK_EXTRA_INFO_KEY, default=None)
+            if dp_chunk_sizes is not None or dp_rank_extra_info is not None:
+                clean_data = data.exclude(
+                    *[k for k in (self.DP_CHUNK_SIZES_KEY, self.DP_RANK_EXTRA_INFO_KEY) if k in data.keys()]
+                )
+                if dp_chunk_sizes is not None:
+                    sizes = [int(s) for s in dp_chunk_sizes]
+                    if len(sizes) != chunks or sum(sizes) != len(clean_data) or any(s < 0 for s in sizes):
+                        raise ValueError(
+                            f"Invalid {self.DP_CHUNK_SIZES_KEY}={sizes} for chunks={chunks}, len={len(clean_data)}"
+                        )
+                    raw_chunks = []
+                    start = 0
+                    for size in sizes:
+                        raw_chunks.append(tu.index_select_tensor_dict(clean_data, list(range(start, start + size))))
+                        start += size
+                else:
+                    raw_chunks = list(tu.chunk_tensordict(clean_data, chunks))
+                if dp_rank_extra_info is not None:
+                    if len(dp_rank_extra_info) != chunks:
+                        raise ValueError(
+                            f"Invalid {self.DP_RANK_EXTRA_INFO_KEY} length {len(dp_rank_extra_info)} != chunks={chunks}"
+                        )
+                    for chunk_td, rank_extra in zip(raw_chunks, dp_rank_extra_info, strict=True):
+                        if rank_extra:
+                            for k, v in rank_extra.items():
+                                tu.assign_non_tensor_data(chunk_td, k, v)
+                return tuple(val.consolidate() for val in raw_chunks)
+
+            raw_chunks = tu.chunk_tensordict(data, chunks)
             return tuple(val.consolidate() for val in raw_chunks)
         if isinstance(data, KVBatchMeta):
             # early translate KVBatchMeta -> BatchMeta to prevent frequent
@@ -1246,6 +1283,40 @@ class BatchData:
             from verl.utils.misc.transferqueue_utils import kv_batch_meta2batch_meta
 
             data = kv_batch_meta2batch_meta(data)
+        if isinstance(data, BatchMeta):
+            extra = data.extra_info or {}
+            dp_chunk_sizes = extra.get(self.DP_CHUNK_SIZES_KEY, None)
+            dp_rank_extra_info = extra.get(self.DP_RANK_EXTRA_INFO_KEY, None)
+            if dp_chunk_sizes is not None or dp_rank_extra_info is not None:
+                base_extra = {
+                    k: v for k, v in extra.items() if k not in (self.DP_CHUNK_SIZES_KEY, self.DP_RANK_EXTRA_INFO_KEY)
+                }
+                if dp_chunk_sizes is not None:
+                    sizes = [int(s) for s in dp_chunk_sizes]
+                    if len(sizes) != chunks or sum(sizes) != data.size or any(s < 0 for s in sizes):
+                        raise ValueError(
+                            f"Invalid {self.DP_CHUNK_SIZES_KEY}={sizes} for chunks={chunks}, size={data.size}"
+                        )
+                    chunk_list = []
+                    start = 0
+                    for size in sizes:
+                        chunk_meta = data.select_samples(list(range(start, start + size)))
+                        chunk_meta.extra_info = copy.deepcopy(base_extra)
+                        chunk_list.append(chunk_meta)
+                        start += size
+                else:
+                    chunk_list = data.chunk(chunks=chunks)
+                    for chunk_meta in chunk_list:
+                        chunk_meta.extra_info = copy.deepcopy(base_extra)
+                if dp_rank_extra_info is not None:
+                    if len(dp_rank_extra_info) != chunks:
+                        raise ValueError(
+                            f"Invalid {self.DP_RANK_EXTRA_INFO_KEY} length {len(dp_rank_extra_info)} != chunks={chunks}"
+                        )
+                    for chunk_meta, rank_extra in zip(chunk_list, dp_rank_extra_info, strict=True):
+                        if rank_extra:
+                            chunk_meta.extra_info.update(copy.deepcopy(rank_extra))
+                return chunk_list
         # DataProto, DataProtoFuture, etc. all expose .chunk()
         return data.chunk(chunks=chunks)
 

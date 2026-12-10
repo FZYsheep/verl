@@ -278,6 +278,24 @@ trainer:
     # fixed_sample uses ppo_mini_batch_size source-prompt/UID samples.
     mini_batch_mode: fixed_trajectory
 
+    # Opt-in dual-granularity (2R micro-batch + 1 mini-batch) EDPAwarePack balancing.
+    # Requires rollout.enable_rollout_routing_replay=true, actor EP > 1, and actor.use_dynamic_bsz=true;
+    # gracefully falls back to dense-only balancing otherwise.
+    eplb_aware_balance: false
+
+    # Trainer-side EPLB granularity: "static", "step", or "micro_step".
+    # EDPAwarePack is disabled when this is "micro_step".
+    eplb_trainer_mode: static
+
+    # Number of feasible fixed-row seeds evaluated by EDPAwarePair (Pareto-optimal default: 2)
+    eplb_pack_num_seeds: 2
+
+    # Targeted cell/trajectory refinement passes in EDPAwarePack (Pareto-optimal default: 2)
+    eplb_pack_refine_passes: 2
+
+    # Physical FLOPs calibration multiplier for MoE vs Dense in EDPAwarePack (1.0 = per-GPU FLOPs ratio)
+    eplb_pack_moe_weight: 1.0
+
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
 

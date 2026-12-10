@@ -368,6 +368,46 @@ class TorchTitanEngine(BaseEngine):
         mesh = self.parallel_dims.get_optional_mesh("cp")
         return None if mesh is None else mesh.get_group()
 
+    def get_expert_parallel_size(self) -> int:
+        return int(self.parallel_dims.ep) if self.parallel_dims.ep_enabled else 1
+
+    def get_expert_parallel_group(self):
+        mesh = self.parallel_dims.get_optional_mesh("ep")
+        return None if mesh is None else mesh.get_group()
+
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        # TorchTitanEngine.forward_backward_batch does not defer FSDP2 gradient sync across
+        # non-final micro-batches, so backward syncs gradients over the full DP+CP ("loss")
+        # mesh every micro-batch.
+        if not forward_only:
+            if not self.parallel_dims.dp_enabled:
+                return None
+            loss_mesh = self.parallel_dims.get_optional_mesh("loss")
+            if loss_mesh is not None and loss_mesh.size() > 1:
+                return loss_mesh.get_group()
+            return self.get_data_parallel_group()
+
+        # Resolve TorchtitanEngineConfig.reshard_after_forward ("default" | "always" | "never")
+        # using torchtitan.distributed.fsdp.get_fsdp_reshard_after_forward_policy semantics.
+        policy = getattr(self.engine_config, "reshard_after_forward", "default")
+        if policy == "always":
+            reshard = True
+        elif policy == "never":
+            reshard = False
+        elif policy == "default":
+            reshard = not self.parallel_dims.pp_enabled
+        else:
+            reshard = bool(policy)
+
+        if not reshard or not self.parallel_dims.dp_shard_enabled:
+            return None
+
+        # Under default spmd_backend="partial_dtensor", ParallelDims exposes "fsdp" (dp_shard * cp)
+        # instead of "dp_shard"; under "full_dtensor" / "spmd_types", it exposes "dp_shard".
+        shard_dim = "dp_shard" if self.parallel_dims.spmd_backend in ("full_dtensor", "spmd_types") else "fsdp"
+        mesh = self.parallel_dims.get_optional_mesh(shard_dim)
+        return mesh.get_group() if (mesh is not None and mesh.size() > 1) else None
+
     def _get_data_parallel_mesh(self):
         """Data-parallel mesh (dp_replicate x dp_shard). Excludes cp: CP ranks share the same samples."""
         return self.parallel_dims.get_optional_mesh("batch")
@@ -397,6 +437,15 @@ class TorchTitanEngine(BaseEngine):
             gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
         return gathered
 
+    def get_phase_packing_specs(self, *, enable_routing_replay=False):
+        # model_forward_step does not implement PP. TP, not CP, is the SP
+        # multiplier passed to prepare_micro_batches for this engine.
+        return self._build_phase_packing_specs(
+            sp_size=self.engine_config.tensor_parallel_size,
+            pp_size=self.parallel_dims.pp,
+            supported=not self.parallel_dims.pp_enabled,
+        )
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False):
         """Perform forward and optionally backward pass on a batch."""
         tu.assign_non_tensor(data, sp_size=self.engine_config.tensor_parallel_size)
@@ -413,6 +462,7 @@ class TorchTitanEngine(BaseEngine):
             data=data,
             dp_group=self.get_data_parallel_group(),
             same_micro_num_in_dp=True,
+            hidden_size=self.get_model_hidden_size(),
         )
 
         output_lst = []

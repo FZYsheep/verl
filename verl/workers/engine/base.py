@@ -18,12 +18,14 @@ The abstract base class defining the interface for model training engines.
 import os
 from abc import abstractmethod
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any, Callable, ContextManager, Generator, Optional
 
 import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
+from verl.utils.tensor.phase_packing import PhasePackingSpec
 
 
 class BaseEngine:
@@ -238,6 +240,112 @@ class BaseEngine:
 
     def get_data_parallel_group(self):
         raise NotImplementedError
+
+    def get_expert_parallel_size(self) -> int:
+        """Return the expert-parallel world size for backends that support expert parallelism."""
+        raise NotImplementedError(f"{type(self).__name__} does not support expert parallelism")
+
+    def get_expert_parallel_group(self):
+        """Return the expert-parallel process group for backends that support expert parallelism."""
+        raise NotImplementedError(f"{type(self).__name__} does not support expert parallelism")
+
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        """Return the non-EP process group that synchronizes on every micro-batch, or ``None``.
+
+        Megatron keeps unsharded weights resident across micro-batches and syncs gradients only at
+        the end of a mini-batch, so it returns ``None``. FSDP2 / VeOmni / HSDP backends return
+        their parameter-sharding (all-gather) or per-micro-batch gradient-sync group when active.
+        """
+        return None
+
+    def get_phase_packing_specs(self, *, enable_routing_replay=False) -> tuple[PhasePackingSpec, PhasePackingSpec]:
+        """Return (inference, update) contracts after initialize(). Backends opt in explicitly."""
+        return PhasePackingSpec(), PhasePackingSpec()
+
+    def _packing_model_metadata(self):
+        """Describe this role's initialized model, without loading a config or querying another worker."""
+        from verl.trainer.ppo.metric_utils import infer_moe_num_experts
+        from verl.utils.tensor.edp_aware_packing import ModelCostSpec
+
+        hf_config = getattr(getattr(self, "module", None), "config", None)
+        if hf_config is None:
+            hf_config = getattr(self.model_config, "hf_config", None)
+        text_config = getattr(hf_config, "text_config", None) or hf_config
+        num_layers = getattr(text_config, "num_hidden_layers", None)
+        if type(num_layers) is not int or num_layers < 1:
+            num_layers = None
+        # A heterogeneous per-layer list is not one global expert space.
+        try:
+            num_experts = infer_moe_num_experts(text_config)
+        except (TypeError, ValueError):
+            num_experts = None
+        if type(num_experts) is not int or num_experts < 1:
+            num_experts = None
+        cost_spec = None
+        if num_layers and getattr(text_config, "hidden_size", None):
+            cost_spec = ModelCostSpec.from_hf_config(text_config)
+        return num_layers, num_experts, cost_spec
+
+    def _build_phase_packing_specs(
+        self,
+        *,
+        sp_size,
+        pp_size=1,
+        vpp_group_size=None,
+        num_batches_divided_by=1,
+        min_num_micro_batch=1,
+        supported=True,
+        replay_r3=False,
+        pp_layer_splits=None,
+        known_no_extra_sync=False,
+    ) -> tuple[PhasePackingSpec, PhasePackingSpec]:
+        """Mirror TrainingWorker's phase defaults. A cap is in *total* input tokens per cell."""
+        config = self.engine_config
+        num_layers, num_experts, cost_spec = self._packing_model_metadata()
+        if cost_spec is not None and pp_layer_splits is not None:
+            cost_spec = replace(cost_spec, num_moe_layers=sum(map(len, pp_layer_splits)))
+
+        def spec(forward_only):
+            per_gpu = config.infer_max_token_len_per_gpu if forward_only else config.max_token_len_per_gpu
+            can_pack = (
+                supported
+                and config.use_dynamic_bsz
+                and (forward_only or not config.forward_only)
+                and type(per_gpu) is int
+                and per_gpu > 0
+            )
+            return PhasePackingSpec(
+                max_token_len=per_gpu * sp_size if can_pack else None,
+                sp_size=sp_size,
+                pp_size=pp_size,
+                vpp_group_size=vpp_group_size,
+                num_batches_divided_by=num_batches_divided_by,
+                min_num_micro_batch=min_num_micro_batch,
+                replay_r3=replay_r3 and (forward_only or not config.forward_only),
+                num_experts=num_experts,
+                num_layers=num_layers,
+                model_cost_spec=cost_spec,
+                pp_layer_splits=pp_layer_splits,
+                known_no_extra_sync=known_no_extra_sync,
+            )
+
+        return spec(True), spec(False)
+
+    def has_micro_step_eplb(self) -> bool:
+        """Whether this engine enables micro-step-level dynamic EPLB (e.g., MoonEP/UltraEP)."""
+        return False
+
+    def get_model_hidden_size(self) -> int | None:
+        """Return the model's ``hidden_size`` from ``model_config.hf_config`` if available."""
+        model_cfg = getattr(self, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_config", None) if model_cfg is not None else None
+        if hf_cfg is None:
+            return None
+        hidden = getattr(hf_cfg, "hidden_size", None)
+        if hidden is None:
+            text_cfg = getattr(hf_cfg, "text_config", None)
+            hidden = getattr(text_cfg, "hidden_size", None) if text_cfg is not None else None
+        return int(hidden) if isinstance(hidden, int) and hidden > 0 else None
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """

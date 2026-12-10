@@ -1034,6 +1034,11 @@ trainer:
   use_v1: true
   v1:
     mini_batch_mode: fixed_trajectory
+    eplb_aware_balance: false
+    eplb_trainer_mode: static
+    eplb_pack_num_seeds: 2
+    eplb_pack_refine_passes: 2
+    eplb_pack_moe_weight: 1.0
     trainer_mode: sync
     sync: {}
     colocate_async:

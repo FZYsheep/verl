@@ -118,6 +118,39 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             return super().get_data_parallel_group()
         return self._parallel_state.get_data_group()
 
+    def get_expert_parallel_size(self) -> int:
+        return int(self._parallel_state.get_ep_group_size())
+
+    def get_expert_parallel_group(self):
+        if self._parallel_state.get_ep_group_size() <= 1:
+            return None
+        return self._parallel_state.get_ep_group()
+
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        if not hasattr(self, "_parallel_state"):
+            return super().get_microbatch_sync_group(forward_only=forward_only)
+
+        # FSDPTurbo reads per-module reshard_after_forward from
+        # fsdp_turbo_config.distributed.fsdp_plan.apply_modules (default True in fully_shard),
+        # ignoring FSDPEngineConfig.reshard_after_forward.
+        fsdp_plan = getattr(getattr(self.fsdp_turbo_config, "distributed", None), "fsdp_plan", None)
+        apply_modules = getattr(fsdp_plan, "apply_modules", None)
+        if isinstance(apply_modules, dict) and apply_modules:
+            reshard = any(
+                not isinstance(plan, dict) or plan.get("reshard_after_forward", True) is not False
+                for plan in apply_modules.values()
+            )
+        else:
+            reshard = True
+
+        # Inherits FSDPEngine.forward_backward_batch, which honors use_no_sync_for_gradient_accumulation.
+        defer_sync = bool(getattr(self.engine_config, "use_no_sync_for_gradient_accumulation", True))
+        if not forward_only and not defer_sync:
+            return self.get_data_parallel_group()
+        if reshard and self._parallel_state.get_fsdp_group_size() > 1:
+            return self._parallel_state.get_fsdp_group()
+        return None
+
     def is_mp_src_rank_with_outputs(self):
         if not hasattr(self, "_parallel_state"):
             return super().is_mp_src_rank_with_outputs()

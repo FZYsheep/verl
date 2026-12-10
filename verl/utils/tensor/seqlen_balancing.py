@@ -15,6 +15,7 @@
 import copy
 import heapq
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import chain
 
 import numpy as np
@@ -24,19 +25,22 @@ from torch import distributed as dist
 from verl.protocol import DataProto
 from verl.utils.distributed.device import get_device_name
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.phase_packing import valid_row_counts
 
 
-def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
+def calculate_workload(seqlen_list: torch.Tensor, hidden_size: int | None = None) -> torch.Tensor:
     """Calculate approximate computational workload for transformer attention.
 
     Estimates FLOPs for dense transformer blocks based on sequence length using
     the formula: FLOPs ≈ 12 * hidden_size² * seqlen + 2 * hidden_size * seqlen²
 
-    The constants are calibrated for a 7B model (hidden_size=4096), yielding:
-    workload ∝ 24576 * seqlen + seqlen²
+    Dividing by ``2 * hidden_size`` yields ``(6 * hidden_size) * seqlen + seqlen²``.
+    When ``hidden_size`` is omitted, defaults to 4096 (yielding ``24576 * seqlen + seqlen²``)
+    for backwards compatibility.
 
     Args:
         seqlen_list: Sequence lengths as a tensor.
+        hidden_size: Optional model hidden dimension for adaptive linear/quadratic weighting.
 
     Returns:
         torch.Tensor: Estimated workload values proportional to actual FLOPs.
@@ -45,7 +49,8 @@ def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
         The returned values are relative workloads, not actual FLOP counts.
         Useful for balancing computation across data parallel ranks.
     """
-    return 24576 * seqlen_list + seqlen_list**2
+    linear_coeff = 6 * int(hidden_size) if hidden_size is not None and hidden_size > 0 else 24576
+    return linear_coeff * seqlen_list + seqlen_list**2
 
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:
@@ -356,6 +361,10 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    hidden_size=None,
+    *,
+    pp_size=1,
+    vpp_group_size=None,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -364,9 +373,10 @@ def rearrange_micro_batches(
         batch (TensorDict): must include "attention_mask" (B*S); other fields are sliced similarly.
         max_token_len (int): max sum of attention_mask per micro-batch.
         dp_group (optional): torch.distributed group for data-parallel sync.
-        num_batches_divided_by (optional): virtual pipeline parallel size, for megatron.
+        num_batches_divided_by (optional): strict divisor of the micro-batch count.
+        pp_size, vpp_group_size (optional): physical PP size and interleaved schedule micro-batch group size.
         same_micro_num_in_dp (bool): if True and dp_group set, pad all ranks to the same count.
-        min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
+        min_num_micro_batch (int, optional): force at least this many non-empty splits.
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
 
@@ -397,17 +407,15 @@ def rearrange_micro_batches(
     # NOTE: num_microbatches <= batch_size, so take the min of this two.
     # When force_group_size > 1, we work with groups instead of individual samples
     num_groups = batch_size // force_group_size
-    num_micro_batches = min(num_groups, ceildiv(total_seqlen, max_token_len))
+    lower_bound = min(num_groups, ceildiv(total_seqlen, max_token_len))
     if min_num_micro_batch is not None:
-        # used to support pp
-        num_micro_batches = max(min_num_micro_batch, num_micro_batches)
+        lower_bound = max(lower_bound, min_num_micro_batch)
     sync_micro_batch_count = dist.is_initialized() and same_micro_num_in_dp and dp_group is not None
+    dp_comm_device = "cpu" if sync_micro_batch_count and dist.get_backend(dp_group) == "gloo" else get_device_name()
     if sync_micro_batch_count:
-        num_micro_batches = torch.tensor([num_micro_batches], device=get_device_name())
-        dist.all_reduce(num_micro_batches, op=dist.ReduceOp.MAX, group=dp_group)
-        num_micro_batches = num_micro_batches.cpu().item()
-    if num_batches_divided_by is not None:
-        num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
+        lower = torch.tensor([lower_bound], device=dp_comm_device)
+        dist.all_reduce(lower, op=dist.ReduceOp.MAX, group=dp_group)
+        lower_bound = lower.item()
 
     # upcast to int64 to avoid potential overflow im `calculate_workload` computation.
     seq_len_effective = seq_len_effective.long()
@@ -415,21 +423,21 @@ def rearrange_micro_batches(
     # When force_group_size > 1, aggregate workloads by groups
     if force_group_size > 1:
         # Calculate workload for each group (sum of workloads of samples in the group)
-        workloads_per_sample = calculate_workload(seq_len_effective)
+        workloads_per_sample = calculate_workload(seq_len_effective, hidden_size=hidden_size)
         workloads_per_sample_grouped = workloads_per_sample.view(num_groups, force_group_size)
         group_workloads = workloads_per_sample_grouped.sum(dim=1).cpu().tolist()
         group_token_lens = seq_len_effective.view(num_groups, force_group_size).sum(dim=1).cpu().tolist()
         workloads = group_workloads
     else:
         # note that seq_len_effective is a GPU tensor. We need to make it a list to avoid D2H!
-        workloads = calculate_workload(seq_len_effective).cpu().tolist()
+        workloads = calculate_workload(seq_len_effective, hidden_size=hidden_size).cpu().tolist()
         group_token_lens = seq_len_effective.cpu().tolist()
 
     max_group_token_len = max(group_token_lens)
     min_num_groups = num_groups
     if sync_micro_batch_count:
         # Fatal constraints must be agreed on before any rank raises; otherwise peers can hang in the next collective.
-        constraints = torch.tensor([max_group_token_len, -num_groups], dtype=torch.long, device=get_device_name())
+        constraints = torch.tensor([max_group_token_len, -num_groups], dtype=torch.long, device=dp_comm_device)
         dist.all_reduce(constraints, op=dist.ReduceOp.MAX, group=dp_group)
         max_group_token_len = int(constraints[0].item())
         min_num_groups = -int(constraints[1].item())
@@ -442,26 +450,30 @@ def rearrange_micro_batches(
 
     # ceildiv(total_seqlen, max_token_len) is only a lower bound because samples are indivisible.
     # Increase the number of micro-batches until the balanced partition also respects the hard limit.
-    step = num_batches_divided_by or 1
-    while True:
-        if num_micro_batches > min_num_groups:
-            raise ValueError(
-                "Cannot satisfy max_token_len while keeping forced groups atomic and using the same "
-                "micro-batch count across DP ranks. "
-                f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
-                f"{min_num_groups} forced groups."
-            )
+    for num_micro_batches in valid_row_counts(
+        lower_bound,
+        min_num_groups,
+        pp_size=pp_size,
+        vpp_group_size=vpp_group_size,
+        num_batches_divided_by=num_batches_divided_by,
+        min_num_micro_batch=min_num_micro_batch,
+    ):
         micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
         within_limit = all(
             sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
         )
         if sync_micro_batch_count:
-            within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
+            within_limit_tensor = torch.tensor([int(within_limit)], device=dp_comm_device)
             dist.all_reduce(within_limit_tensor, op=dist.ReduceOp.MIN, group=dp_group)
             within_limit = bool(within_limit_tensor.item())
         if within_limit:
             break
-        num_micro_batches += step
+    else:
+        raise ValueError(
+            "Cannot satisfy max_token_len while keeping forced groups atomic and using the same micro-batch count "
+            f"across DP ranks: {min_num_groups=}, {pp_size=}, {vpp_group_size=}, "
+            f"{min_num_micro_batch=}, {num_batches_divided_by=}."
+        )
 
     if force_group_size > 1:
         # Convert group indices back to sample indices.
@@ -532,6 +544,9 @@ def prepare_dynamic_batch(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    *,
+    pp_size=1,
+    vpp_group_size=None,
 ) -> tuple[list[DataProto], list[list[int]]]:
     """
     Prepare a batch for dynamic batching.
@@ -552,6 +567,8 @@ def prepare_dynamic_batch(
         same_micro_num_in_dp=same_micro_num_in_dp,
         min_num_micro_batch=min_num_micro_batch,
         use_dynamic_bsz_balance=use_dynamic_bsz_balance,
+        pp_size=pp_size,
+        vpp_group_size=vpp_group_size,
     )
     micro_batches = []
     for i, batch_idx in enumerate(batch_idx_list):
@@ -670,6 +687,8 @@ def build_balancing_units(
     sample_groups: Sequence[Sequence[int]],
     unit_size: int,
     shuffle_seed: int | Sequence[int] | None = None,
+    group_lengths: Sequence[int] | None = None,
+    stratum_block_size: int = 1,
 ) -> list[list[int]]:
     """Pack indivisible sample groups into sequential balancing units.
 
@@ -680,6 +699,16 @@ def build_balancing_units(
             fewer groups when ``len(sample_groups)`` is not divisible by ``unit_size``.
         shuffle_seed: Optional deterministic seed used to permute ``sample_groups`` before
             packing them into units.
+        group_lengths: Optional total token length per sample group. When provided and
+            multiple full units exist, performs length-stratified within-stratum shuffled
+            assignment across full units so every mini-batch sees a balanced length
+            distribution (preventing random ``R+1`` micro-batch inflation) while keeping
+            each group's marginal unit assignment uniformly randomized.
+        stratum_block_size: Number of consecutive-length groups dealt together as a twin block
+            (typically ``dp_size`` when ``unit_size % dp_size == 0``). Dealing ``dp_size``-sized
+            length-twin blocks preserves cross-DP ``O(S^2)`` attention pairing parity inside
+            every mini-batch at ultra-long contexts (64K-256K) while keeping equal lengths
+            across mini-batches.
 
     Returns:
         List of balancing units, where each unit is the flattened sample index list of its
@@ -690,12 +719,45 @@ def build_balancing_units(
     if unit_size <= 0:
         raise ValueError(f"unit_size must be positive, got {unit_size}")
     groups = list(sample_groups)
+    num_groups = len(groups)
+    if group_lengths is not None:
+        if len(group_lengths) != num_groups:
+            raise ValueError(f"group_lengths length {len(group_lengths)} != len(sample_groups) {num_groups}")
+        num_full_units = num_groups // unit_size
+        if num_full_units > 1:
+            rng = np.random.default_rng(shuffle_seed) if shuffle_seed is not None else None
+            # Break length ties randomly when a seed is provided; keep trailing partial unit untouched.
+            tie_break = rng.permutation(num_groups).tolist() if rng is not None else list(range(num_groups))
+            ordered_idx = sorted(range(num_groups), key=lambda i: (-int(group_lengths[i]), tie_break[i]))
+            full_count = num_full_units * unit_size
+            full_idx = ordered_idx[:full_count]
+            tail_idx = ordered_idx[full_count:]
+
+            blk = max(1, int(stratum_block_size))
+            if unit_size % blk != 0:
+                blk = 1
+            blocks = [full_idx[i : i + blk] for i in range(0, full_count, blk)]
+
+            unit_buckets: list[list[int]] = [[] for _ in range(num_full_units)]
+            for start in range(0, len(blocks), num_full_units):
+                stratum = blocks[start : start + num_full_units]
+                if rng is not None:
+                    perm = rng.permutation(len(stratum)).tolist()
+                    stratum = [stratum[p] for p in perm]
+                for u_idx, grp_block in enumerate(stratum):
+                    unit_buckets[u_idx].extend(grp_block)
+
+            units = [[index for grp_i in bucket for index in groups[grp_i]] for bucket in unit_buckets]
+            if tail_idx:
+                units.append([index for grp_i in tail_idx for index in groups[grp_i]])
+            return units
+
     if shuffle_seed is not None:
-        order = np.random.default_rng(shuffle_seed).permutation(len(groups)).tolist()
+        order = np.random.default_rng(shuffle_seed).permutation(num_groups).tolist()
         groups = [groups[i] for i in order]
     return [
         [index for group in groups[start : start + unit_size] for index in group]
-        for start in range(0, len(groups), unit_size)
+        for start in range(0, num_groups, unit_size)
     ]
 
 
@@ -765,3 +827,161 @@ def coalesce_unit_layout(
         "global_mini_batch_sizes": coalesce(unit_global_sizes),
         "global_mini_batch_padding_counts": coalesce(unit_padding_counts),
     }
+
+
+# A row identifies the rollout replay format, not a model-weight or placement
+# snapshot. Both axes are absolute, zero-based indices (never a compressed
+# MoE-layer ordinal or a physical EP rank). R2/ref rows are not compatible.
+EPLB_COUNTS_FIELD = "routed_expert_counts"
+EPLB_ROUTE_TAG = "eplb_route"
+EPLB_ROUTE_VERSION = "rollout_r3_predictor_v2"
+_INTEGER_DTYPES = (
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+    torch.uint16,
+    torch.uint32,
+    torch.uint64,
+)
+
+
+@dataclass(frozen=True)
+class EplbCountConsumer:
+    """Verified actor decoder axes and first consuming step for this manager's lifetime."""
+
+    num_layers: int
+    num_experts: int
+    first_step: int = 0
+    routed_layer_ids: tuple[int, ...] | None = None
+
+
+def eplb_route_tag(num_layers: int, num_experts: int, routed_layer_ids: tuple[int, ...] | None = None) -> dict:
+    """Identify validated predictor-row counts; native terminal routes and engine padding are not observed."""
+    return {
+        "version": EPLB_ROUTE_VERSION,
+        "role": "actor",
+        "layer_axis": "transformer_index",
+        "expert_axis": "logical_expert_id",
+        "num_layers": num_layers,
+        "num_experts": num_experts,
+        **({"routed_layer_ids": list(routed_layer_ids)} if routed_layer_ids is not None else {}),
+    }
+
+
+def normalize_eplb_counts(counts, n: int, num_layers: int, num_experts: int) -> torch.Tensor:
+    """Validate a TQ field and return a regular tensor, never indexing a nested tensor."""
+    shape = (num_layers, num_experts)
+
+    def validate(tensor, expected_shape):
+        if not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided or tensor.is_nested:
+            raise ValueError("expected a strided tensor")
+        if tensor.shape != expected_shape:
+            raise ValueError(f"expected shape {expected_shape}, got {tuple(tensor.shape)}")
+        if tensor.dtype not in _INTEGER_DTYPES:
+            raise ValueError(f"counts must have integer dtype, got {tensor.dtype}")
+        # PyTorch does not implement reductions / advanced indexing for all
+        # unsigned widths. Also reject uint64 counts that overflow int64.
+        if tensor.dtype in (torch.uint16, torch.uint32, torch.uint64):
+            tensor = tensor.to(torch.int64)
+        if tensor.min().item() < 0:
+            raise ValueError("negative or out-of-range counts")
+        return tensor
+
+    if isinstance(counts, torch.Tensor) and counts.is_nested:
+        rows = counts.unbind(0)
+        if len(rows) != n:
+            raise ValueError(f"expected {n} rows, got {len(rows)}")
+        return torch.stack([validate(row, shape) for row in rows])
+    return validate(counts, (n, *shape))
+
+
+def compute_trajectory_expert_counts(
+    routed_experts: torch.Tensor | np.ndarray | Sequence,
+    num_experts: int,
+    *,
+    chunk_tokens: int = 1024,
+    routed_layer_ids: tuple[int, ...] | None = None,
+    validate_replay: bool = False,
+) -> torch.Tensor:
+    """Aggregate one trajectory's unpadded per-token logical routes into ``[num_layers, num_experts]``.
+
+    Args:
+        routed_experts: Unpadded routing indices with shape ``[num_tokens, num_layers, topk]``.
+        num_experts: Total number of logical experts per MoE layer.
+        chunk_tokens: Maximum number of token rows converted to long and accumulated at once.
+        routed_layer_ids: Optional verified decoder layer subset. Other rows are filler, not routes.
+        validate_replay: Reject ambiguous zero singletons and duplicate top-k choices rather than
+            attributing a native/unrecorded route to a replay expert.
+
+    Returns:
+        ``int32`` tensor of shape ``[num_layers, num_experts]`` containing logical expert token counts.
+    """
+    if type(num_experts) is not int or num_experts <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}")
+    if type(chunk_tokens) is not int or chunk_tokens <= 0:
+        raise ValueError(f"chunk_tokens must be positive, got {chunk_tokens}")
+    if isinstance(routed_experts, torch.Tensor | np.ndarray):
+        shape = routed_experts.shape
+    elif len(routed_experts):
+        shape = (len(routed_experts), *torch.as_tensor(routed_experts[0]).shape)
+    else:
+        shape = (0,)
+    if len(shape) != 3 or min(shape[1:]) <= 0:
+        raise ValueError(f"Expected routed_experts with shape [tokens, layers, topk], got {tuple(shape)}")
+    tokens, num_layers, topk = shape
+    if tokens * topk > torch.iinfo(torch.int32).max:
+        raise ValueError("trajectory too large for int32 counts")
+    active = None
+    if routed_layer_ids is not None:
+        if not routed_layer_ids or any(type(i) is not int or not 0 <= i < num_layers for i in routed_layer_ids):
+            raise ValueError("invalid routed layer IDs")
+        if len(set(routed_layer_ids)) != len(routed_layer_ids):
+            raise ValueError("duplicate routed layer IDs")
+        if len(routed_layer_ids) != num_layers:
+            active = torch.tensor(routed_layer_ids, dtype=torch.long)
+    counts = torch.zeros((num_layers if active is None else len(active), num_experts), dtype=torch.int32)
+    for start in range(0, tokens, chunk_tokens):
+        raw = routed_experts[start : start + chunk_tokens]
+        if isinstance(raw, np.ndarray) and (not raw.flags.writeable or any(stride < 0 for stride in raw.strides)):
+            raw = raw.copy()
+        ids = torch.as_tensor(raw)
+        if ids.dtype not in _INTEGER_DTYPES or ids.shape[1:] != (num_layers, topk):
+            raise ValueError("routing records must have consistent layer/topk axes and integer expert IDs")
+        ids = ids.to(device="cpu", dtype=torch.long)
+        if active is not None:
+            ids = ids.index_select(1, active)
+        if ids.min().item() < 0 or ids.max().item() >= num_experts:
+            raise ValueError(f"routed_experts ids out of range [0, {num_experts})")
+        if validate_replay:
+            if topk == 1:
+                # Without a per-row presence mask, a zero singleton is also the filler encoding.
+                if (ids == 0).any().item():
+                    raise ValueError("ambiguous zero top-1 replay record")
+            else:
+                ordered = ids.sort(dim=-1).values
+                if (ordered[..., 1:] == ordered[..., :-1]).any().item():
+                    raise ValueError("duplicate top-k replay record; native routing demand is unknown")
+        flat_ids = ids.permute(1, 0, 2).reshape(len(counts), -1)
+        counts.scatter_add_(1, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+    if active is not None:
+        return counts.new_zeros((num_layers, num_experts)).index_copy_(0, active, counts)
+    return counts
+
+
+def aggregate_expert_counts_to_physical_ep(expert_counts: torch.Tensor, ep_size: int) -> torch.Tensor:
+    """Bucket contiguous logical experts along the last dimension into ``ep_size`` physical EP ranks.
+
+    Under static identity EP placement (``eplb_trainer_mode == "static"``), logical experts
+    ``[p * k, (p + 1) * k)`` reside on physical EP rank ``p`` (with ``k = num_experts // ep_size``).
+    Summing logical counts per physical rank exposes true hardware collisions between distinct
+    logical experts co-located on the same GPU and shrinks collective payloads by ``k``x.
+    """
+    if ep_size <= 1 or expert_counts.ndim < 2:
+        return expert_counts
+    num_experts = int(expert_counts.shape[-1])
+    if num_experts <= ep_size or num_experts % ep_size != 0:
+        return expert_counts
+    experts_per_rank = num_experts // ep_size
+    return expert_counts.reshape(*expert_counts.shape[:-1], ep_size, experts_per_rank).sum(dim=-1)

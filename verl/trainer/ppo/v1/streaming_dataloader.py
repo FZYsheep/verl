@@ -27,6 +27,7 @@ Modes:
 """
 
 import asyncio
+import inspect
 import logging
 import math
 import os
@@ -62,6 +63,7 @@ from verl.utils.dataset.dataloader import (
 from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.misc.import_utils import load_class_from_fqn, load_extern_type
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.seqlen_balancing import EplbCountConsumer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -70,6 +72,24 @@ VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DE
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
+
+
+def _consumer_kwarg(method, consumer):
+    """Only opt in an explicit parameter, not a legacy factory's forwarding **kwargs."""
+    if consumer is not None:
+        try:
+            param = inspect.signature(method).parameters.get("eplb_count_consumer")
+        except (TypeError, ValueError):
+            return {}  # opaque legacy factory
+        if param is not None and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+            return {"eplb_count_consumer": consumer}
+    return {}
+
+
+def dataloader_consumer_kwarg(config, consumer):
+    if consumer is None:
+        return {}
+    return _consumer_kwarg(resolve_streaming_dataloader_cls(config).init_agent_loop_manager, consumer)
 
 
 # --------------------------------------------------------------------------- #
@@ -276,6 +296,7 @@ class StreamingDataloader:
         llm_client,
         teacher_client=None,
         reward_loop_worker_handles=None,
+        eplb_count_consumer: EplbCountConsumer | None = None,
     ) -> dict[str, int | None]:
         """Attach rollout, teacher, and reward clients after trainer/engine initialization."""
         manager_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
@@ -285,6 +306,7 @@ class StreamingDataloader:
             llm_client=llm_client,
             teacher_client=teacher_client,
             reward_loop_worker_handles=reward_loop_worker_handles,
+            **_consumer_kwarg(manager_cls.create, eplb_count_consumer),
         )
         return self.get_train_dataloader_info()
 

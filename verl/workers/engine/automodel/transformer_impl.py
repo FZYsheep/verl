@@ -223,6 +223,10 @@ class AutomodelEngine(BaseEngine):
         )
         return scheduler
 
+    def get_phase_packing_specs(self, *, enable_routing_replay=False):
+        # prepare_micro_batches uses its default SP multiplier (not cp_size or tp_size).
+        return self._build_phase_packing_specs(sp_size=1)
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
         torch.distributed.all_reduce(
@@ -232,7 +236,10 @@ class AutomodelEngine(BaseEngine):
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data,
+            dp_group=self.get_data_parallel_group(),
+            same_micro_num_in_dp=True,
+            hidden_size=self.get_model_hidden_size(),
         )
 
         output_lst = []
@@ -320,6 +327,78 @@ class AutomodelEngine(BaseEngine):
         if self.device_mesh is not None:
             return self.device_mesh.get_group(mesh_dim="dp")
         return torch.distributed.group.WORLD
+
+    def get_expert_parallel_size(self) -> int:
+        if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names:
+            return self.moe_mesh["ep"].size()
+        return 1
+
+    def get_expert_parallel_group(self):
+        if self.moe_mesh is not None and "ep" in self.moe_mesh.mesh_dim_names and self.moe_mesh["ep"].size() > 1:
+            return self.moe_mesh.get_group(mesh_dim="ep")
+        return None
+
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        strategy = getattr(self.engine_config, "distributed_strategy", "fsdp2")
+
+        if strategy == "ddp":
+            # AutomodelEngine.forward_backward_batch does not wrap DDP with no_sync().
+            if not forward_only and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                return torch.distributed.group.WORLD
+            return None
+
+        if self.device_mesh is None:
+            return None
+
+        def _get_mesh_group(dim_name: str):
+            try:
+                from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+
+                sub = get_flat_mesh(self.device_mesh, dim_name)
+            except Exception:
+                if dim_name not in (self.device_mesh.mesh_dim_names or ()):
+                    return None
+                sub = self.device_mesh[dim_name]
+            return sub.get_group() if sub.size() > 1 else None
+
+        if strategy == "megatron_fsdp":
+            zero_stage = int(getattr(self.distributed_config, "zero_dp_strategy", 3))
+            if forward_only and zero_stage < 3:
+                return None
+            return _get_mesh_group("dp_cp") or _get_mesh_group("dp")
+
+        # FSDP2 strategy:
+        # - AutomodelEngine.forward_backward_batch calls prepare_for_grad_accumulation()
+        #   (not get_sync_ctx()), which only defers grad sync & reshard_after_backward for
+        #   MoE models when backend_config.enable_fsdp_optimizations=True.
+        backend_cfg = getattr(self.engine_config, "backend_config", None) or {}
+        actual_defer_sync = bool(
+            getattr(self.engine_config, "ep_size", 1) > 1 and backend_cfg.get("enable_fsdp_optimizations", False)
+        )
+        if not forward_only and not actual_defer_sync:
+            return _get_mesh_group("dp_cp") or _get_mesh_group("dp")
+
+        # Resolve effective FSDP2 reshard_after_forward:
+        # FSDP2Config.reshard_after_forward (if explicitly set) > MoEParallelizerConfig (default False for EP > 1)
+        # > dense Automodel heuristic (not pp_enabled).
+        cfg_reshard = getattr(self.distributed_config, "reshard_after_forward", None)
+        if cfg_reshard is not None:
+            reshard = bool(cfg_reshard)
+        elif getattr(self.engine_config, "ep_size", 1) > 1:
+            moe_cfg = getattr(self.engine_config, "moe_config", None) or {}
+            reshard = bool(moe_cfg.get("reshard_after_forward", False))
+        else:
+            reshard = int(getattr(self.engine_config, "pp_size", 1)) <= 1
+
+        if not reshard:
+            return None
+
+        dp_shard_size = (
+            self.device_mesh["dp_shard"].size() if "dp_shard" in (self.device_mesh.mesh_dim_names or ()) else 1
+        )
+        if dp_shard_size <= 1:
+            return None
+        return _get_mesh_group("dp_shard_cp") or _get_mesh_group("dp_shard")
 
     def is_mp_src_rank_with_outputs(self):
         if self.device_mesh is not None and "tp" in self.device_mesh.mesh_dim_names:

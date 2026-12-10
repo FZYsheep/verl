@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import operator
+
 import torch
 from tensordict import TensorDict
 
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.phase_packing import check_num_rows
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+from verl.workers.engine import prepacked
 
 
 def pad_packed_inputs(
@@ -54,10 +58,41 @@ def prepare_micro_batches(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    hidden_size=None,
+    *,
+    prepacked_validation_group=None,
+    pp_size=1,
+    vpp_group_size=None,
 ):
+    """Prepare micro-batches, preserving contiguous cells when the controller supplied a plan.
+
+    A scheduled dispatch carries common NonTensorData ``prepacked_plan_required=True`` and a
+    rank-local version. Inference (v1) checks its plan here. For updates (v2), the worker has
+    already admitted all optimizer windows in a single vote; each window just slices its rows.
+    Without either header or an explicit validation group, sizes are a local slicing
+    request: the caller need not participate in WORLD (or even the rest of ``dp_group``).
+
+    The admission vote covers the whole phase, not just ``dp_group``: e.g. two PP stages in
+    different DP groups must not make independent decisions. Ray dispatches the phase to the
+    worker WORLD by default. Callers running a phase on only part of WORLD must pass its
+    pre-existing, participant-wide ``prepacked_validation_group`` on every participating rank.
     """
-    Prepare micro batches from data.
-    """
+    keys = data.keys()
+    if (
+        prepacked.REQUIRED in keys
+        or prepacked.VERSION in keys
+        or prepacked_validation_group is not None
+        or (prepacked.SIZES in keys and tu.get_non_tensor_data(data, prepacked.SIZES, None) is not None)
+    ):
+        return prepacked.prepare_prepacked(
+            data,
+            group=prepacked_validation_group,
+            divisor=num_batches_divided_by,
+            min_rows=min_num_micro_batch,
+            pp_size=pp_size,
+            vpp_group_size=vpp_group_size,
+        )
+
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     sp_size = tu.get_non_tensor_data(data=data, key="sp_size", default=1)
 
@@ -76,14 +111,26 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            hidden_size=hidden_size,
+            pp_size=pp_size,
+            vpp_group_size=vpp_group_size,
         )
     else:
         total_data_size = len(data)
         micro_batch_size_per_gpu = data["micro_batch_size_per_gpu"]
-        assert total_data_size % (force_group_size * micro_batch_size_per_gpu) == 0, (
+        chunk_size = force_group_size * micro_batch_size_per_gpu
+        assert total_data_size % chunk_size == 0, (
             "data size must be divisible by force_group_size * micro_batch_size_per_gpu"
         )
-        micro_batches = tu.chunk_tensordict(data, total_data_size // (micro_batch_size_per_gpu * force_group_size))
+        num_chunks = operator.index(total_data_size // chunk_size)
+        check_num_rows(
+            num_chunks,
+            pp_size=pp_size,
+            vpp_group_size=vpp_group_size,
+            num_batches_divided_by=num_batches_divided_by,
+            min_num_micro_batch=min_num_micro_batch,
+        )
+        micro_batches = tu.chunk_tensordict(data, num_chunks)
         batch_idx_list = None
     return micro_batches, batch_idx_list
 
@@ -122,7 +169,6 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
     each losses_reduced contains 1. model_output, 2. loss, 3. metrics.
     """
 
-    use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     pad_mode = tu.get_non_tensor_data(data=data, key="pad_mode", default=DatasetPadMode.NO_PADDING)
     assert pad_mode == DatasetPadMode.NO_PADDING, "postprocess_batch_func only support NO_PADDING pad_mode"
 
@@ -155,8 +201,8 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
         else:
             raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
-        # reverse with dynamic bsz
-        if use_dynamic_bsz:
+        # reverse with dynamic bsz or Route-A micro-batch reordering
+        if indices is not None:
             model_output[key] = restore_dynamic_batch(model_output[key], indices)
 
     # loss

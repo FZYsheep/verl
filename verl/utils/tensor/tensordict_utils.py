@@ -593,6 +593,7 @@ def make_variable_batch_iterator(
     mini_batch_sizes: Sequence[int],
     epochs: int,
     global_batch_sizes: Sequence[int] | None = None,
+    prepacked_micro_batch_sizes: Sequence[Sequence[int]] | None = None,
 ) -> Iterator[TensorDict]:
     """Yield consecutive mini-batches whose row counts may differ.
 
@@ -600,6 +601,8 @@ def make_variable_batch_iterator(
     the worker so UID groups and per-mini-batch DP balancing remain intact.
     When ``global_batch_sizes`` is provided, each yielded mini-batch carries
     its corresponding unpadded ``global_batch_size`` non-tensor metadata.
+    When ``prepacked_micro_batch_sizes`` is provided, each yielded mini-batch also
+    carries its controller-planned ``prepacked_micro_batch_sizes`` list.
     """
     if not mini_batch_sizes or any(size <= 0 for size in mini_batch_sizes):
         raise ValueError(f"mini_batch_sizes must contain positive sizes, got {mini_batch_sizes}")
@@ -612,6 +615,11 @@ def make_variable_batch_iterator(
         raise ValueError(
             f"global_batch_sizes must match mini_batch_sizes in length, got "
             f"{len(global_batch_sizes)} and {len(mini_batch_sizes)}"
+        )
+    if prepacked_micro_batch_sizes is not None and len(prepacked_micro_batch_sizes) != len(mini_batch_sizes):
+        raise ValueError(
+            f"prepacked_micro_batch_sizes must match mini_batch_sizes in length, got "
+            f"{len(prepacked_micro_batch_sizes)} and {len(mini_batch_sizes)}"
         )
 
     boundaries = []
@@ -626,6 +634,10 @@ def make_variable_batch_iterator(
                 mini_batch = index_select_tensor_dict(tensordict, list(range(start, end)))
                 if global_batch_sizes is not None:
                     assign_non_tensor_data(mini_batch, "global_batch_size", global_batch_sizes[step_idx])
+                if prepacked_micro_batch_sizes is not None:
+                    assign_non_tensor_data(
+                        mini_batch, "prepacked_micro_batch_sizes", list(prepacked_micro_batch_sizes[step_idx])
+                    )
                 yield mini_batch
 
     return iter(get_data())

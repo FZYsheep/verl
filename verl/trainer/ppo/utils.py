@@ -112,12 +112,44 @@ def need_critic(config: DictConfig) -> bool:
         return False
 
 
+EP_SUPPORTED_STRATEGIES = ("megatron", "veomni", "torchtitan", "automodel", "fsdp_turbo")
+EPLB_TRAINER_MODES = ("static", "step", "micro_step")
+
+
 def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
     """Validate the PPO optimizer mini-batch mode and its shuffle constraints."""
     v1_config = config.trainer.get("v1") or {}
     mode = v1_config.get("mini_batch_mode", MINI_BATCH_MODE_FIXED_TRAJECTORY)
     if mode not in MINI_BATCH_MODES:
         raise ValueError(f"trainer.v1.mini_batch_mode must be one of {MINI_BATCH_MODES}, got {mode!r}")
+    eplb_trainer_mode = v1_config.get("eplb_trainer_mode", "static")
+    if eplb_trainer_mode not in EPLB_TRAINER_MODES:
+        raise ValueError(f"trainer.v1.eplb_trainer_mode must be one of {EPLB_TRAINER_MODES}, got {eplb_trainer_mode!r}")
+    pack_num_seeds = v1_config.get("eplb_pack_num_seeds", 2)
+    if isinstance(pack_num_seeds, bool) or not isinstance(pack_num_seeds, int) or pack_num_seeds < 1:
+        raise ValueError(f"trainer.v1.eplb_pack_num_seeds must be an integer >= 1, got {pack_num_seeds!r}")
+    pack_refine_passes = v1_config.get("eplb_pack_refine_passes", 2)
+    if isinstance(pack_refine_passes, bool) or not isinstance(pack_refine_passes, int) or pack_refine_passes < 0:
+        raise ValueError(f"trainer.v1.eplb_pack_refine_passes must be an integer >= 0, got {pack_refine_passes!r}")
+    pack_moe_weight = v1_config.get("eplb_pack_moe_weight", 1.0)
+    if (
+        isinstance(pack_moe_weight, bool)
+        or not isinstance(pack_moe_weight, int | float)
+        or not (math.isfinite(pack_moe_weight) and pack_moe_weight >= 0.0)
+    ):
+        raise ValueError(f"trainer.v1.eplb_pack_moe_weight must be a finite float >= 0.0, got {pack_moe_weight!r}")
+    eplb_aware = bool(v1_config.get("eplb_aware_balance", False))
+    actor_strategy = config.actor_rollout_ref.actor.get("strategy", None)
+    if (
+        eplb_aware
+        and eplb_trainer_mode == "step"
+        and actor_strategy is not None
+        and actor_strategy not in EP_SUPPORTED_STRATEGIES
+    ):
+        raise ValueError(
+            f"trainer.v1.eplb_trainer_mode='step' is not supported for actor strategy {actor_strategy!r}; "
+            f"supported EP-capable strategies are {EP_SUPPORTED_STRATEGIES}."
+        )
     if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
         return
 

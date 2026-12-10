@@ -18,6 +18,7 @@
 import asyncio
 import logging
 import os
+from itertools import groupby
 from typing import Any
 
 import ray
@@ -31,8 +32,16 @@ from verl.experimental.agent_loop import (
     AgentLoopWorker,
     get_trajectory_info,
 )
+from verl.trainer.ppo.metric_utils import infer_moe_num_experts
 from verl.trainer.ppo.v1 import tq_schema
 from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.tensor.seqlen_balancing import (
+    EPLB_COUNTS_FIELD,
+    EPLB_ROUTE_TAG,
+    EplbCountConsumer,
+    compute_trajectory_expert_counts,
+    eplb_route_tag,
+)
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
@@ -58,6 +67,60 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+        self._eplb_count_consumer: EplbCountConsumer | None = None
+
+    def set_eplb_count_consumer(self, consumer: EplbCountConsumer) -> None:
+        """Bind this manager's verified actor consumer once at startup (not a trajectory cache)."""
+        self._eplb_count_consumer = consumer
+
+    def _actor_replay_counts(self, output):
+        # The rollout worker already owns the resolved HF config. Never load a second
+        # checkpoint config (possibly with different overrides) for this optional field.
+        hf_config = self.model_config.hf_config
+        text = getattr(hf_config, "text_config", None) or hf_config
+        layers = getattr(text, "num_hidden_layers", None)
+        try:
+            experts = infer_moe_num_experts(text)
+        except (TypeError, ValueError):
+            # Heterogeneous per-layer expert spaces cannot be encoded by [L,E].
+            return None
+        consumer = self._eplb_count_consumer
+        if (layers, experts) != (consumer.num_layers, consumer.num_experts):
+            return None
+        # as_dict() stores replay IDs as int16. A histogram of the original
+        # wider IDs would not describe that consumer's replay space.
+        if experts > torch.iinfo(torch.int16).max + 1:
+            return None
+        raw = output.routed_experts
+        # Compact or otherwise unknown layer axes cannot be interpreted as
+        # absolute decoder-layer IDs. Do not count as_dict()'s trailing filler.
+        if len(getattr(raw, "shape", ())) != 3 or raw.shape[0] == 0 or raw.shape[1] != layers:
+            return None
+        topk = getattr(text, "num_experts_per_tok", None)
+        if topk is not None and raw.shape[2] != topk:
+            return None
+        # Megatron build_r3_replay_mask keeps only [0, T-1) when a response is
+        # supervised. VeOmni reverts duplicate targets to native. Count only
+        # their verifiable common predictor prefix, never native/physical load.
+        n = len(output.prompt_ids) + len(output.response_ids) - 1
+        if n <= 0 or not any(output.response_mask) or raw.shape[0] < n:
+            return None
+        if raw.shape[0] > n and (raw.shape[2] == 1 or bool(raw[n].any())):
+            # A genuinely captured terminal row (e.g. truncated generation) can
+            # replay on VeOmni but not on Megatron. Only a zero K>1 filler is unambiguous.
+            return None
+        try:
+            return compute_trajectory_expert_counts(
+                raw[:n],
+                experts,
+                routed_layer_ids=consumer.routed_layer_ids,
+                validate_replay=True,
+            )
+        except ValueError as exc:
+            if not getattr(self, "_warned_invalid_eplb_routes", False):
+                logger.warning("Skipping optional actor R3 counts: %s", exc)
+                self._warned_invalid_eplb_routes = True
+            return None
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Spawn agent loop for each sample in the batch without waiting for the results."""
@@ -232,6 +295,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
+        consumer = getattr(self, "_eplb_count_consumer", None)
+        collect_counts = not validate and consumer is not None and kwargs["global_steps"] >= consumer.first_step
         for i, output in enumerate(outputs):
             prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
             responses = torch.tensor(output.response_ids, dtype=torch.int64)
@@ -245,6 +310,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
             field.update(kwargs)
+            counts = self._actor_replay_counts(output) if collect_counts and output.routed_experts is not None else None
+            if counts is not None:
+                field[EPLB_COUNTS_FIELD] = counts
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask
@@ -270,13 +338,23 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     "max_global_steps": field["extra_fields"].get("max_global_steps"),
                 }
             )
+            if counts is not None:
+                tags[-1][EPLB_ROUTE_TAG] = eplb_route_tag(*counts.shape, routed_layer_ids=consumer.routed_layer_ids)
 
-        await tq.async_kv_batch_put(
-            keys=keys,
-            fields=list_of_dict_to_tensordict(fields),
-            tags=tags,
-            partition_id="train" if not validate else "val",
-        )
+        # A session may return a mix of trajectories with/without optional routes.
+        # TensorDict columns cannot silently borrow the first sample's field set.
+        def schema(i):
+            routes = fields[i].get("routed_experts")
+            return fields[i].keys(), tuple(routes.shape[1:]) if routes is not None else None
+
+        for _, group in groupby(range(len(fields)), key=schema):
+            indexes = list(group)
+            await tq.async_kv_batch_put(
+                keys=[keys[i] for i in indexes],
+                fields=list_of_dict_to_tensordict([fields[i] for i in indexes]),
+                tags=[tags[i] for i in indexes],
+                partition_id="train" if not validate else "val",
+            )
 
 
 class AgentLoopManagerTQ(AgentLoopManager):
@@ -288,10 +366,14 @@ class AgentLoopManagerTQ(AgentLoopManager):
 
     @classmethod
     @auto_await
-    async def create(cls, *args, **kwargs):
+    async def create(cls, *args, eplb_count_consumer: EplbCountConsumer | None = None, **kwargs):
         """Create agent loop manager."""
         instance = cls(*args, **kwargs)
         await instance._init_agent_loop_workers()
+        if eplb_count_consumer is not None:
+            await asyncio.gather(
+                *(worker.set_eplb_count_consumer.remote(eplb_count_consumer) for worker in instance.agent_loop_workers)
+            )
         return instance
 
     def generate_sequences(self, prompts: TensorDict) -> None:

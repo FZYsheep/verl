@@ -273,7 +273,7 @@ class VeOmniEngine(FSDPEngine):
         self._uses_fsdp2_cpu_offload_policy = self.engine_config.enable_fsdp_offload
 
         self.use_ulysses_sp = parallel_state.get_parallel_state().sp_enabled
-        self.ulysses_sequence_parallel_size = self.engine_config.ulysses_parallel_size
+        self.ulysses_sequence_parallel_size = parallel_state.get_parallel_state().ulysses_size
 
         if self.use_ulysses_sp:
             self.ulysses_parallel_group = parallel_state.get_parallel_state().device_mesh["sp"].get_group()
@@ -512,7 +512,8 @@ class VeOmniEngine(FSDPEngine):
         Returns:
             Any: The output of the forward pass, which can be used for loss computation or other purposes.
         """
-        tu.assign_non_tensor(data, sp_size=parallel_state.get_parallel_state().ulysses_size)
+        # A colocated role can initialize another VeOmni mesh after this one.
+        tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
 
         # compute num_tokens in global batch for loss normalization
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
@@ -523,7 +524,10 @@ class VeOmniEngine(FSDPEngine):
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data,
+            dp_group=self.get_data_parallel_group(),
+            same_micro_num_in_dp=True,
+            hidden_size=self.get_model_hidden_size(),
         )
 
         # Router replay state machine: decide RECORD vs REPLAY for this step.
@@ -581,6 +585,31 @@ class VeOmniEngine(FSDPEngine):
 
     def get_context_parallel_group(self):
         raise NotImplementedError
+
+    def get_expert_parallel_size(self) -> int:
+        ps = parallel_state.get_parallel_state()
+        return ps.ep_size if ps.ep_enabled else 1
+
+    def get_expert_parallel_group(self):
+        ps = parallel_state.get_parallel_state()
+        return ps.ep_group if ps.ep_enabled else None
+
+    def get_microbatch_sync_group(self, *, forward_only: bool = False):
+        ps = parallel_state.get_parallel_state()
+        if forward_only:
+            if not getattr(self.engine_config, "enable_full_shard", False):
+                return None
+            if ps.dp_shard_sp_enabled:
+                return ps.dp_shard_sp_group
+            if ps.dp_shard_enabled:
+                return ps.dp_shard_group
+            return None
+        # VeOmniEngine.forward_backward_batch currently does not wrap non-final micro-batches
+        # with no_sync, so backward syncs gradients across the full FSDP mesh (dp_sp = dp_replicate x dp_shard x sp)
+        # every micro-batch.
+        if ps.fsdp_enabled:
+            return ps.fsdp_group
+        return None
 
     def is_mp_src_rank_with_outputs(self):
         """
@@ -931,6 +960,13 @@ def _prepare_veomni_flash_attention_kwargs(position_ids: torch.Tensor) -> dict[s
 
 @EngineRegistry.register(model_type="language_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
+    def get_phase_packing_specs(self, *, enable_routing_replay=False):
+        # Only the LM head arms the installed replay controller with rollout routes.
+        return self._build_phase_packing_specs(
+            sp_size=self.ulysses_sequence_parallel_size,
+            replay_r3=enable_routing_replay and self._router_replay_mode == "R3" and self._router_replay is not None,
+        )
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)

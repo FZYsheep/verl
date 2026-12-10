@@ -1,0 +1,154 @@
+# syntax=hub.byted.org/third/dockerfile:1.7-labs
+# Incremental unified image built on top of verl-vllm-mooncake 1.0.0.5:
+#   Base: hub.byted.org/seed_infra_platform/verl-vllm-mooncake:12c8fe77945bae85d37afa0cce5dcf36
+#   Additions:
+#     1. Packages present in verl/docker/Dockerfile.vllm.mooncake but missing from 1.0.0.5:
+#        - harbor 0.23.0, byted-harbor-mido 0.1.1rc6, byted-seed-mido-runner 0.1.1rc13,
+#          byted-seed-mido-tool 0.1.1, tomli-w 1.2.0
+#        - fla-core 0.5.2, flash-linear-attention 0.5.2
+#        - pillow, multi-storage-client, braceexpand, bracex, wcmatch, xattr, filetype,
+#          mfusepy, rapidyaml, deprecation, webdataset, jmespath, prettytable, lark, pyroute2
+#     2. VeOmni training backend support:
+#        - veomni 0.1.14 (--no-deps to protect unified datasets / transformers / torch pins)
+#        - liger-kernel 0.8.4, timm
+
+FROM hub.byted.org/seed_infra_platform/verl-vllm-mooncake:12c8fe77945bae85d37afa0cce5dcf36
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ARG PIP_INDEX_URL=https://bytedpypi.byted.org/simple
+ARG PIP_EXTRA_INDEX_URL=https://pypi.org/simple
+
+# Delta packages from verl/docker/Dockerfile.vllm.mooncake not installed in 1.0.0.5
+ARG HARBOR_VERSION=0.23.0
+ARG BYTED_HARBOR_MIDO_VERSION=0.1.1rc6
+ARG BYTED_MIDO_RUNNER_VERSION=0.1.1rc13
+ARG BYTED_MIDO_TOOL_VERSION=0.1.1
+ARG FLA_VERSION=0.5.2
+
+# VeOmni training backend
+ARG VEOMNI_VERSION=0.1.14
+ARG LIGER_KERNEL_VERSION=0.8.4
+
+ENV NO_VCS_VERSION=1 \
+    UV_NO_CACHE=1 \
+    UV_HTTP_TIMEOUT=300 \
+    PIP_NO_CACHE_DIR=1
+
+# ==============================================================================
+# 1. Install delta packages from Dockerfile.vllm.mooncake + VeOmni (--no-deps
+#    to preserve unified torch 2.14 / vLLM / transformers 5.18 / datasets pins)
+# ==============================================================================
+RUN <<'INSTALL_DELTA_AND_VEOMNI'
+uv pip install \
+    --python /usr/bin/python3.12 \
+    --break-system-packages \
+    --no-deps \
+    --reinstall \
+    --index-url "${PIP_INDEX_URL}" \
+    --extra-index-url "${PIP_EXTRA_INDEX_URL}" \
+    --index-strategy unsafe-best-match \
+    "harbor==${HARBOR_VERSION}" \
+    "byted-harbor-mido==${BYTED_HARBOR_MIDO_VERSION}" \
+    "byted-seed-mido-runner==${BYTED_MIDO_RUNNER_VERSION}" \
+    "byted-seed-mido-tool==${BYTED_MIDO_TOOL_VERSION}" \
+    "tomli-w==1.2.0" \
+    "fla-core==${FLA_VERSION}" \
+    "flash-linear-attention==${FLA_VERSION}" \
+    "pillow" \
+    "multi-storage-client" \
+    "braceexpand" "bracex" "wcmatch" "xattr" "filetype" "mfusepy" "rapidyaml" "deprecation" "webdataset" \
+    "jmespath" "prettytable" "lark" "pyroute2" \
+    "liger-kernel==${LIGER_KERNEL_VERSION}" \
+    "timm" \
+    "veomni==${VEOMNI_VERSION}"
+
+# Restore base-image python-users group write perms without touching unchanged layers.
+SITE_DIR="$(/usr/bin/python3.12 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+PLAT_DIR="$(/usr/bin/python3.12 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+BIN_DIR="$(/usr/bin/python3.12 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"
+find "${SITE_DIR}" "${PLAT_DIR}" "${BIN_DIR}" \( ! -group python-users -o ! -perm -g+w \) \
+    -exec chgrp python-users {} + -exec chmod g+w {} +
+find "${SITE_DIR}" "${PLAT_DIR}" "${BIN_DIR}" -type d ! -perm -g+s -exec chmod g+s {} +
+
+rm -rf /root/.cache/uv /root/.cache/pip
+INSTALL_DELTA_AND_VEOMNI
+
+# ==============================================================================
+# 2. Build-time unified environment sanity checks (single /usr/bin/python3.12)
+# ==============================================================================
+RUN <<'VERIFY_ENV'
+export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"
+
+/usr/bin/python3.12 - <<'PY_UNIFIED_CHECK'
+import hashlib, shutil
+from importlib import metadata as md
+from pathlib import Path
+
+import torch, torchvision, torchaudio, torchcodec, triton
+from PIL import Image as _PILImage
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _chunk_gdr
+import multistorageclient as _msc
+from megatron.bridge.training.config import DistributedDataParallelConfig as _DDPCfg
+import vllm, mooncake.store
+import ray, ray._private.gcs_utils
+import transfer_queue, safetensors, transformers, huggingface_hub
+import transformer_engine, transformer_engine.pytorch
+import flash_attn, deep_ep, apex, amp_C
+import megatron.core, mbridge, modelopt, pulp, scipy
+from megatron.bridge import AutoBridge
+import seed.sandbox.terminal_sandbox.async_sandbox.terminal
+import harbor, mido.harbor, mido.runner
+
+# VeOmni backend & runtime checks
+import veomni, liger_kernel, tilelang, torchdata, trl, timm
+from veomni.arguments import AcceleratorConfig, FSDPConfig, MixedPrecisionConfig, OpsImplementationConfig
+from veomni.distributed import parallel_state
+from veomni.distributed.torch_parallelize import build_parallelize_model
+from veomni.models.auto import build_foundation_model
+from veomni.models.checkpoint import export_weights, get_checkpoint_tensor_converter
+from veomni.optim import build_lr_scheduler, build_optimizer
+from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
+from veomni.utils.moe_router_replay import set_active_replay, validate_model_for_replay
+
+assert torch.__version__.startswith("2.14."), torch.__version__
+assert ray.__version__ == "2.46.0.18", ray.__version__
+assert md.version("mooncake-transfer-engine-cuda13") == "0.3.14", md.version("mooncake-transfer-engine-cuda13")
+assert transformers.__version__ == "5.18.0", transformers.__version__
+assert safetensors.__version__ == "0.8.0", safetensors.__version__
+assert md.version("byted-wandb") == "0.14.12", md.version("byted-wandb")
+assert md.version("megatron-core") == "0.19.2", md.version("megatron-core")
+assert md.version("megatron-bridge") == "0.6.2", md.version("megatron-bridge")
+assert md.version("nvidia-modelopt") == "0.47.0", md.version("nvidia-modelopt")
+assert md.version("harbor") == "0.23.0", md.version("harbor")
+assert md.version("flash-linear-attention") == "0.5.2", md.version("flash-linear-attention")
+assert md.version("veomni") == "0.1.14", md.version("veomni")
+assert md.version("liger-kernel") == "0.8.4", md.version("liger-kernel")
+assert shutil.which("mooncake_master"), "mooncake_master not found on PATH"
+assert shutil.which("mooncake_client"), "mooncake_client not found on PATH"
+
+util_py = Path(md.distribution("mbridge").locate_file("mbridge/core/util.py")).resolve()
+util_sha = hashlib.sha256(util_py.read_bytes()).hexdigest()
+assert util_sha == "dc762815117005b69dfc543d2bc3d78a68b083264eeae21ff20f726fe3b0e1aa", util_sha
+
+print(
+    "PASS unified check:",
+    f"torch={torch.__version__}",
+    f"vllm={vllm.__version__}",
+    f"mooncake={md.version('mooncake-transfer-engine-cuda13')}",
+    f"ray={ray.__version__}",
+    f"te={md.version('transformer-engine')}",
+    f"mcore={md.version('megatron-core')}",
+    f"mbridge={md.version('mbridge')}",
+    f"megatron-bridge={md.version('megatron-bridge')}",
+    f"veomni={md.version('veomni')}",
+    f"liger-kernel={md.version('liger-kernel')}",
+    f"fla={md.version('flash-linear-attention')}",
+    f"harbor={md.version('harbor')}",
+    f"transformers={transformers.__version__}",
+    AutoBridge.__name__,
+)
+PY_UNIFIED_CHECK
+
+test -x /opt/tiger/prometheus/prometheus
+VERIFY_ENV

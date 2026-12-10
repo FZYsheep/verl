@@ -26,7 +26,7 @@ import psutil
 import torch
 from codetiming import Timer
 from omegaconf import DictConfig, open_dict
-from tensordict import NonTensorData, TensorDict
+from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -56,6 +56,7 @@ from verl.workers.config import (
     TrainingWorkerConfig,
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.prepacked import is_marked_update, prepare_prepacked_update
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
@@ -183,11 +184,40 @@ class TrainingWorker(Worker, DistProfilerExtension):
         )
 
         # build dispatch info
+        import socket
+
+        try:
+            ep_size = self.engine.get_expert_parallel_size()
+            ep_group = self.engine.get_expert_parallel_group() if ep_size > 1 else None
+        except NotImplementedError:
+            ep_group_id = None
+            ep_rank = None
+        else:
+            if ep_size > 1 and ep_group is not None:
+                ep_group_id = min(torch.distributed.get_process_group_ranks(ep_group))
+                ep_rank = int(torch.distributed.get_rank(ep_group))
+            else:
+                ep_group_id = None
+                ep_rank = None
+
+        def _pg_canonical_id(pg):
+            if pg is None:
+                return None
+            ranks = torch.distributed.get_process_group_ranks(pg)
+            return min(ranks) if len(ranks) > 1 else None
+
+        fwd_sync_group_id = _pg_canonical_id(self.engine.get_microbatch_sync_group(forward_only=True))
+        bwd_sync_group_id = _pg_canonical_id(self.engine.get_microbatch_sync_group(forward_only=False))
         self._register_dispatch_collect_info(
             mesh_name="train",
             dp_rank=self.engine.get_data_parallel_rank(),
             is_collect=self.engine.is_mp_src_rank_with_outputs(),
             is_mp_src=self.engine.is_mp_src_rank(),
+            ep_group_id=ep_group_id,
+            ep_rank=ep_rank,
+            node_id=socket.gethostname(),
+            fwd_sync_group_id=fwd_sync_group_id,
+            bwd_sync_group_id=bwd_sync_group_id,
         )
 
         if hasattr(self.model_config, "hf_config"):
@@ -212,12 +242,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.loss_fn = loss_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def reset(self):
+    def reset(self, *, enable_routing_replay=False):
         """
         Reset the model engine to the initial state. If the engine is not initialized,
         we initialize it. Otherwise, reload ckpt and reset states
         """
         self.engine.initialize()
+        specs = self.engine.get_phase_packing_specs(enable_routing_replay=enable_routing_replay)
+        self._publish_packing_specs("train", *specs)
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
@@ -282,9 +314,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     def _make_mini_batches(self, data: TensorDict) -> tuple[Iterator[TensorDict], int]:
         """Build the mini-batch iterator and total optimizer update count for one local shard."""
+        if is_marked_update(data):
+            return prepare_prepacked_update(self, data)
+
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
         padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)
+        local_mini_batch_sizes = tu.pop(data, key="local_mini_batch_sizes", default=None)
+        local_prepacked_mb_sizes = tu.pop(data, key="local_prepacked_micro_batch_sizes", default=None)
         padding_mask = tu.pop(data, key=tu.PADDING_MASK_KEY, default=None)
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
@@ -294,10 +331,16 @@ class TrainingWorker(Worker, DistProfilerExtension):
         if global_sizes is not None:
             assert mini_batch_size is None and padding_mask is None
             assert padding_counts is not None and len(padding_counts) == len(global_sizes)
-            assert all(size % dp_size == 0 for size in global_sizes), (
-                f"Every global mini-batch size must be divisible by dp_size={dp_size}, got {global_sizes}"
-            )
-            local_sizes = [size // dp_size for size in global_sizes]
+            if local_mini_batch_sizes is not None:
+                local_sizes = [int(s) for s in local_mini_batch_sizes]
+                assert len(local_sizes) == len(global_sizes), (
+                    f"local_mini_batch_sizes length {len(local_sizes)} != global_sizes length {len(global_sizes)}"
+                )
+            else:
+                assert all(size % dp_size == 0 for size in global_sizes), (
+                    f"Every global mini-batch size must be divisible by dp_size={dp_size}, got {global_sizes}"
+                )
+                local_sizes = [size // dp_size for size in global_sizes]
             real_global_sizes = [max(1, size - pad) for size, pad in zip(global_sizes, padding_counts, strict=True)]
             return (
                 tu.make_variable_batch_iterator(
@@ -305,6 +348,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     mini_batch_sizes=local_sizes,
                     epochs=epochs,
                     global_batch_sizes=real_global_sizes,
+                    prepacked_micro_batch_sizes=local_prepacked_mb_sizes,
                 ),
                 len(global_sizes) * epochs,
             )
@@ -359,8 +403,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Controller-owned layouts preserve explicit global boundaries. Worker-owned
         layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
         """
-        disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
+        admitted = is_marked_update(data)
+        read_offload = tu.get if admitted else tu.pop
+        disable_auto_offload = read_offload(data, key="disable_auto_offload", default=False)
 
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
@@ -369,21 +415,20 @@ class TrainingWorker(Worker, DistProfilerExtension):
             update_outputs = []
 
             for update_index, mini_batch in enumerate(mini_batches):
-                if "input_ids" in mini_batch:
-                    local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
-                    token_counts_by_rank = [None] * torch.distributed.get_world_size(
-                        self.engine.get_data_parallel_group()
-                    )
-                    torch.distributed.all_gather_object(
-                        token_counts_by_rank, local_token_counts, self.engine.get_data_parallel_group()
-                    )
-                    global_token_num = [count for rank_counts in token_counts_by_rank for count in rank_counts]
-                else:
+                if not admitted:
                     global_token_num = None
-
+                    if "input_ids" in mini_batch:
+                        local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
+                        token_counts_by_rank = [None] * torch.distributed.get_world_size(
+                            self.engine.get_data_parallel_group()
+                        )
+                        torch.distributed.all_gather_object(
+                            token_counts_by_rank, local_token_counts, self.engine.get_data_parallel_group()
+                        )
+                        global_token_num = [count for counts in token_counts_by_rank for count in counts]
+                    tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
                 tu.assign_non_tensor(
                     mini_batch,
-                    global_token_num=NonTensorData(global_token_num),
                     update_lr_scheduler=update_index == num_optimizer_updates - 1,
                     disable_auto_offload=True,
                 )
@@ -730,7 +775,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
-            self.actor.reset()
+            # Only actor compute_log_prob/update_actor set enable_routing_replay
+            # on their inputs. The independent ref entry point disables it.
+            self.actor.reset(enable_routing_replay=self.enable_routing_replay)
             self.actor.set_loss_fn(self.loss_fn)
             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
             # vLLM accepts hyphenated option names as well.

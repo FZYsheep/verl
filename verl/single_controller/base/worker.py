@@ -18,7 +18,7 @@ the class for Worker
 import os
 import socket
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import ray
 
@@ -27,6 +27,7 @@ from verl.utils.distributed.device import (
     get_torch_device,
     get_visible_devices_keyword,
 )
+from verl.utils.tensor.phase_packing import PhasePackingSpec
 
 from .decorator import Dispatch, Execute, register
 
@@ -35,6 +36,13 @@ from .decorator import Dispatch, Execute, register
 class DispatchInfo:
     dp_rank: int
     is_mp_src: bool
+    ep_group_id: int | None = None
+    ep_rank: int | None = None
+    node_id: str | None = None
+    fwd_sync_group_id: int | None = None
+    bwd_sync_group_id: int | None = None
+    fwd_packing_spec: PhasePackingSpec | None = None
+    bwd_packing_spec: PhasePackingSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +86,20 @@ class Worker(WorkerHelper):
 
     fused_worker_attr_name = "fused_worker_dict"
 
-    def _register_dispatch_collect_info(self, mesh_name: str, dp_rank: int, is_collect: bool, is_mp_src: bool = True):
+    def _register_dispatch_collect_info(
+        self,
+        mesh_name: str,
+        dp_rank: int,
+        is_collect: bool,
+        is_mp_src: bool = True,
+        ep_group_id: int | None = None,
+        ep_rank: int | None = None,
+        node_id: str | None = None,
+        fwd_sync_group_id: int | None = None,
+        bwd_sync_group_id: int | None = None,
+        fwd_packing_spec: PhasePackingSpec | None = None,
+        bwd_packing_spec: PhasePackingSpec | None = None,
+    ):
         """Register the dp_rank for a given mesh name. This function is meant to be called by the worker
 
         Args:
@@ -90,11 +111,41 @@ class Worker(WorkerHelper):
                 Whether the dp_rank is used for collect.
             is_mp_src (bool):
                 Whether this rank is the source rank for worker-side model-parallel dispatch.
+            ep_group_id (int | None):
+                Canonical identifier of this worker's expert-parallel group when EP > 1, else ``None``.
+            ep_rank (int | None):
+                Rank of this worker inside its expert-parallel group ``[0, ep_size)`` when EP > 1.
+            node_id (str | None):
+                Physical host/node identifier for multi-node EP locality-aware scheduling.
+            fwd_sync_group_id (int | None):
+                Canonical ID of the micro-batch forward sync group (e.g. FSDP2/VeOmni shard group
+                when ``reshard_after_forward=True`` / ``enable_full_shard=True``), else ``None``.
+            bwd_sync_group_id (int | None):
+                Canonical ID of the micro-batch backward sync group (e.g. FSDP shard or full DP
+                group when per-micro-batch all-gather/reduce-scatter occurs), else ``None``.
+            fwd_packing_spec, bwd_packing_spec (PhasePackingSpec | None):
+                Inference and update contracts, if already available at registration.
         """
         if mesh_name in self.__dispatch_info or mesh_name in self.__collect_info:
             raise ValueError(f"mesh_name {mesh_name} has been registered")
-        self.__dispatch_info[mesh_name] = DispatchInfo(dp_rank=dp_rank, is_mp_src=is_mp_src)
+        self.__dispatch_info[mesh_name] = DispatchInfo(
+            dp_rank=dp_rank,
+            is_mp_src=is_mp_src,
+            ep_group_id=ep_group_id,
+            ep_rank=ep_rank,
+            node_id=node_id,
+            fwd_sync_group_id=fwd_sync_group_id,
+            bwd_sync_group_id=bwd_sync_group_id,
+            fwd_packing_spec=fwd_packing_spec,
+            bwd_packing_spec=bwd_packing_spec,
+        )
         self.__collect_info[mesh_name] = CollectInfo(is_collect=is_collect)
+
+    def _publish_packing_specs(self, mesh_name: str, fwd: PhasePackingSpec, bwd: PhasePackingSpec):
+        """Publish post-initialization capabilities without re-registering the mesh."""
+        self.__dispatch_info[mesh_name] = replace(
+            self.__dispatch_info[mesh_name], fwd_packing_spec=fwd, bwd_packing_spec=bwd
+        )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def _query_dispatch_info(self, mesh_name: str):

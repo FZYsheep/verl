@@ -20,7 +20,9 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from functools import partial
+from itertools import accumulate
 from pprint import pprint
 from typing import Any, Optional
 
@@ -37,7 +39,7 @@ from transfer_queue import KVBatchMeta
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
-from verl.protocol import DataProto, DataProtoFuture
+from verl.protocol import BatchData, DataProto, DataProtoFuture
 from verl.single_controller.ray import (
     RayClassWithInitArgs,
     RayWorkerGroup,
@@ -72,7 +74,11 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1 import tq_schema
-from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY, resolve_gen_batch_size
+from verl.trainer.ppo.v1.streaming_dataloader import (
+    DAPO_FILTERED_REWARD_COUNTS_KEY,
+    dataloader_consumer_kwarg,
+    resolve_gen_batch_size,
+)
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.trainer.utils.skip import SkipManager
@@ -93,14 +99,25 @@ from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.edp_aware_packing import (
+    log_edp_aware_pack_metrics,
+    plan_edp_aware_pack,
+    resolve_sync_groups_from_ids,
+)
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
+from verl.utils.tensor.phase_packing import PhasePackingSpec, update_shard_signature
 from verl.utils.tensor.seqlen_balancing import (
+    EPLB_COUNTS_FIELD,
+    EPLB_ROUTE_TAG,
+    EplbCountConsumer,
     build_balancing_units,
     calculate_workload,
     coalesce_unit_layout,
+    eplb_route_tag,
     get_seqlen_balanced_partitions,
     get_unit_balanced_partitions,
     log_seqlen_unbalance,
+    normalize_eplb_counts,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
@@ -119,6 +136,13 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 _MINIBATCH_LAYOUT_KEY = "_minibatch_layout"
+
+
+def _phase_view(batch: KVBatchMeta, extra: dict) -> KVBatchMeta:
+    """Keep fallback metadata (notably ref's no_lora_adapter) out of subsequent phases."""
+    view = copy(batch)
+    view.extra_info = {**(batch.extra_info or {}), **extra}
+    return view
 
 
 class PPOTrainer(ABC):
@@ -156,6 +180,7 @@ class PPOTrainer(ABC):
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
+        self._eplb_balance_warned_keys: set[str] = set()
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
 
@@ -208,6 +233,7 @@ class PPOTrainer(ABC):
                         llm_client=self.get_llm_client(),
                         teacher_client=self.get_teacher_client(),
                         reward_loop_worker_handles=self.get_reward_handles(),
+                        **dataloader_consumer_kwarg(self.config, self._get_eplb_count_consumer()),
                     )
                 )
                 self._apply_train_dataloader_info(info)
@@ -763,6 +789,16 @@ class PPOTrainer(ABC):
         self.tokenizer = model_config.tokenizer
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
+        hf_cfg = getattr(model_config, "hf_config", None)
+        text_cfg = getattr(hf_cfg, "text_config", None) if hf_cfg is not None else None
+
+        def _cfg_pos_int(attr: str) -> int | None:
+            val = getattr(hf_cfg, attr, None) if hf_cfg is not None else None
+            if val is None and text_cfg is not None:
+                val = getattr(text_cfg, attr, None)
+            return int(val) if isinstance(val, int) and val > 0 else None
+
+        self._actor_hidden_size = _cfg_pos_int("hidden_size")
 
     def _set_total_training_steps(self, total_training_steps: int) -> None:
         """Set trainer and optimizer scheduling horizons from the resolved step budget."""
@@ -1639,6 +1675,494 @@ class PPOTrainer(ABC):
         return max(info.dp_rank for info in dispatch_infos) + 1
 
     @staticmethod
+    def _get_worker_ep_groups(
+        worker_group,
+        mesh_name: str,
+        *,
+        allow_single_ep_group: bool = False,
+    ) -> tuple[list[list[int]] | None, str | None]:
+        """Group DP ranks by their EP domain, or return ``(None, reason)`` if unavailable/non-nested.
+
+        Deduplicating per-``ep_group_id`` DP-rank domains automatically collapses identical
+        mappings across pipeline stages (``pp > 1``) and tensor/context parallel ranks while
+        rejecting cross-boundary non-nested EP/DP overlaps.
+        """
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        dispatch_infos = worker_group._dispatch_info[mesh_name]
+        if not dispatch_infos:
+            return None, "empty"
+
+        dp_size = max(info.dp_rank for info in dispatch_infos) + 1
+        ep_to_dps: dict[int, set[int]] = defaultdict(set)
+        for info in dispatch_infos:
+            if info.ep_group_id is None:
+                return None, "ep_disabled"
+            ep_to_dps[info.ep_group_id].add(info.dp_rank)
+
+        unique_domains = sorted({tuple(sorted(dps)) for dps in ep_to_dps.values()})
+        if not allow_single_ep_group and len(unique_domains) <= 1:
+            return None, "single_ep_group"
+
+        flat_dps = [dp_rank for domain in unique_domains for dp_rank in domain]
+        group_sizes = {len(domain) for domain in unique_domains}
+        if len(group_sizes) != 1 or sorted(flat_dps) != list(range(dp_size)):
+            return None, "non_nested"
+        return [list(domain) for domain in unique_domains], None
+
+    def _warn_eplb_balance_once(self, key: str, message: str) -> None:
+        warned = getattr(self, "_eplb_balance_warned_keys", None)
+        if warned is None:
+            warned = set()
+            self._eplb_balance_warned_keys = warned
+        if key not in warned:
+            warned.add(key)
+            logger.warning(message)
+
+    def _get_eplb_count_consumer(self) -> EplbCountConsumer | None:
+        """Advertise a writer only for an initialized, compatible actor mesh and a consuming phase."""
+        v1 = self.config.trainer.get("v1") or {}
+        if (
+            not v1.get("eplb_aware_balance")
+            or v1.get("eplb_trainer_mode", "static") == "micro_step"
+            or v1.get("eplb_pack_moe_weight", 1.0) <= 0
+            or self.config.trainer.get("val_only", False)
+            or not self.config.actor_rollout_ref.rollout.get("enable_rollout_routing_replay")
+        ):
+            return None
+        wg = self.actor_rollout_wg
+        groups, _ = self._get_worker_ep_groups(wg, "actor", allow_single_ep_group=True)
+        if not groups or sum(map(len, groups)) <= 1 or (self._get_worker_ep_size(wg, "actor") or 0) <= 1:
+            return None
+        actor = self.config.actor_rollout_ref.actor
+        models = [actor, self.config.critic] if self.use_critic else [actor]
+        worker_shuffle = self._get_mini_batch_mode() == MINI_BATCH_MODE_FIXED_TRAJECTORY and any(
+            model.get("shuffle") and model.get("ppo_epochs", 1) > 1 for model in models
+        )
+        bypass = (self.config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False)
+        use_forward = not bypass or (self.ref_in_actor and self.use_reference_policy)
+        phases = []
+        for enabled, forward_only in ((use_forward, True), (not worker_shuffle, False)):
+            if not enabled:
+                continue
+            spec = PPOTrainer._get_phase_packing_spec(wg, "actor", forward_only=forward_only)
+            layers = spec.replay_layers() if spec is not None and spec.force_group_size == 1 else None
+            if layers is not None:
+                active = layers if len(layers) != spec.num_layers else None
+                first_step = 0 if forward_only else self.config.trainer.get("critic_warmup", 0)
+                phases.append((spec.num_layers, spec.num_experts, active, first_step))
+        if not phases or len({phase[:3] for phase in phases}) != 1:
+            return None
+        layers, experts, active, _ = phases[0]
+        return EplbCountConsumer(layers, experts, first_step=min(p[3] for p in phases), routed_layer_ids=active)
+
+    def _fetch_eplb_expert_counts(
+        self,
+        batch: KVBatchMeta,
+        *,
+        num_experts: int | None = None,
+        num_layers: int | None = None,
+        routed_layer_ids: tuple[int, ...] | None = None,
+    ) -> torch.Tensor | None:
+        """Read one actor R3 window, returning strided counts in batch key order or no counts.
+
+        The phase caller checks that the target replays the actor's rollout routes. No
+        values are retained across calls: keys may be cleared/reissued by the dataloader.
+        """
+
+        def fallback(reason: str, detail: str):
+            self._warn_eplb_balance_once(f"eplb_counts_{reason}", f"Using length-only balancing: {detail}")
+
+        real_indices = [idx for idx, tag in enumerate(batch.tags) if not tag.get("is_padding", False)]
+        if not real_indices:
+            return None
+        if any(n is not None and (type(n) is not int or n <= 0) for n in (num_layers, num_experts)):
+            fallback("target_axes", "the requested layer/expert dimensions are invalid")
+            return None
+
+        for idx in real_indices:
+            route = batch.tags[idx].get(EPLB_ROUTE_TAG)
+            if not isinstance(route, dict):
+                fallback("no_provenance", f"key {batch.keys[idx]!r} has no versioned rollout route metadata")
+                return None
+            layers, experts = route.get("num_layers"), route.get("num_experts")
+            if type(layers) is not int or layers <= 0 or type(experts) is not int or experts <= 0:
+                fallback("axes", f"key {batch.keys[idx]!r} declares invalid layer/expert dimensions")
+                return None
+            num_layers = layers if num_layers is None else num_layers
+            num_experts = experts if num_experts is None else num_experts
+            if route != eplb_route_tag(num_layers, num_experts, routed_layer_ids):
+                fallback("route_mismatch", f"key {batch.keys[idx]!r} has incompatible route source/version or axes")
+                return None
+
+        real_keys = [batch.keys[idx] for idx in real_indices]
+        try:
+            data = tq.kv_batch_get(keys=real_keys, partition_id=batch.partition_id, select_fields=[EPLB_COUNTS_FIELD])
+        except ValueError as exc:
+            # Only TQ's documented absence/not-ready cases are optional data;
+            # serializer, client, transport and worker failures must propagate.
+            if str(exc) not in {
+                "Some fields are not ready in all the requested keys!",
+                "keys or partition were not found!",
+            } and (" keys were not found in partition " not in str(exc)):
+                raise
+            fallback("not_ready", str(exc))
+            return None
+
+        counts = data.get(EPLB_COUNTS_FIELD, None)
+        if counts is None:
+            fallback("missing_field", f"{EPLB_COUNTS_FIELD} is not present on all requested keys")
+            return None
+        try:
+            counts = normalize_eplb_counts(counts, len(real_keys), num_layers, num_experts)
+        except ValueError as exc:
+            fallback("invalid", str(exc))
+            return None
+
+        if len(real_indices) == len(batch):
+            return counts
+
+        full_counts = counts.new_zeros((len(batch), *counts.shape[1:]))
+        full_counts[torch.as_tensor(real_indices, dtype=torch.long)] = counts
+        return full_counts
+
+    @staticmethod
+    def _get_worker_ep_size(worker_group, mesh_name: str) -> int | None:
+        """Return the EP process-group size inferred from worker dispatch metadata, or ``None``."""
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        dispatch_infos = worker_group._dispatch_info[mesh_name]
+        if not dispatch_infos or any(info.ep_group_id is None for info in dispatch_infos):
+            return None
+        ep_counts: dict[int, int] = defaultdict(int)
+        for info in dispatch_infos:
+            ep_counts[info.ep_group_id] += 1
+        sizes = set(ep_counts.values())
+        if len(sizes) != 1:
+            return None
+        ep_size = next(iter(sizes))
+        return ep_size if ep_size > 1 else None
+
+    @staticmethod
+    def _get_worker_dp_local_ep_ranks(worker_group, mesh_name: str) -> list[list[int]] | None:
+        """Infer per-DP-rank node-local physical EP ranks for multi-node EP locality matching.
+
+        Returns ``None`` when EP does not span multiple physical nodes or metadata is absent.
+        """
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        dispatch_infos = worker_group._dispatch_info[mesh_name]
+        if not dispatch_infos:
+            return None
+        if any(info.ep_group_id is None or info.ep_rank is None or info.node_id is None for info in dispatch_infos):
+            return None
+
+        dp_size = max(info.dp_rank for info in dispatch_infos) + 1
+        # Map (ep_group_id, node_id) -> set of physical ep_ranks hosted on that node
+        ep_node_ranks: dict[tuple[int, str], set[int]] = defaultdict(set)
+        ep_nodes: dict[int, set[str]] = defaultdict(set)
+        for info in dispatch_infos:
+            ep_node_ranks[(info.ep_group_id, info.node_id)].add(int(info.ep_rank))
+            ep_nodes[info.ep_group_id].add(info.node_id)
+
+        if all(len(nodes) <= 1 for nodes in ep_nodes.values()):
+            return None
+
+        dp_local: list[set[int]] = [set() for _ in range(dp_size)]
+        for info in dispatch_infos:
+            dp_local[info.dp_rank].update(ep_node_ranks[(info.ep_group_id, info.node_id)])
+        return [sorted(s) for s in dp_local]
+
+    @staticmethod
+    def _get_worker_sync_groups(
+        worker_group,
+        mesh_name: str,
+        ep_groups: list[list[int]],
+        *,
+        is_forward_only: bool,
+    ) -> list[list[int]]:
+        """Derive micro-batch lockstep ``sync_groups`` via Union-Find over EP and FSDP/grad sync IDs."""
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        dispatch_infos = worker_group._dispatch_info[mesh_name]
+        dp_size = sum(len(g) for g in ep_groups)
+        if not dispatch_infos:
+            return [[g] for g in range(len(ep_groups))]
+
+        sync_attr = "fwd_sync_group_id" if is_forward_only else "bwd_sync_group_id"
+        spec_attr = "fwd_packing_spec" if is_forward_only else "bwd_packing_spec"
+        dp_sync_ids: list[set[int]] = [set() for _ in range(dp_size)]
+        for info in dispatch_infos:
+            sid = getattr(info, sync_attr, None)
+            spec = getattr(info, spec_attr, None)
+            if sid is None and spec is not None and not spec.known_no_extra_sync:
+                # Unknown shard/gradient domain: use a conservative *cost proxy*;
+                # this does not add a per-row synchronization to execution.
+                return [list(range(len(ep_groups)))]
+            if sid is not None and 0 <= info.dp_rank < dp_size:
+                dp_sync_ids[info.dp_rank].add(int(sid))
+        return resolve_sync_groups_from_ids(ep_groups, dp_sync_ids)
+
+    def _get_actor_hidden_size(self) -> int | None:
+        """Return the actor model's ``hidden_size`` if resolved, else ``None``."""
+        hidden = getattr(self, "_actor_hidden_size", None)
+        return int(hidden) if isinstance(hidden, int) and hidden > 0 else None
+
+    @staticmethod
+    def _get_phase_packing_spec(worker_group, mesh_name: str, *, forward_only: bool) -> PhasePackingSpec | None:
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        attr = "fwd_packing_spec" if forward_only else "bwd_packing_spec"
+        specs = [getattr(info, attr, None) for info in worker_group._dispatch_info[mesh_name]]
+        if not specs or not isinstance(specs[0], PhasePackingSpec) or not specs[0].can_pack:
+            return None
+        if not forward_only and any(
+            not isinstance(s, PhasePackingSpec) or vars(s).get("update_plan_version") != 2 for s in specs
+        ):
+            # A pre-v2 worker would enter an object gather, not the new numeric vote.
+            # Use instance storage: dataclass defaults also appear on stale unpickled objects.
+            return None
+        # Compare *all* physical workers, not just output ranks: a PP/VPP peer
+        # with a different divisor would not be able to consume the same rows.
+        return specs[0] if all(s == specs[0] for s in specs[1:]) else None
+
+    def _is_edp_aware_pack_enabled(self) -> bool:
+        """Whether unified dual-granularity ``EDPAwarePack`` is active."""
+        v1_cfg = self.config.trainer.get("v1") or {}
+        if not bool(v1_cfg.get("eplb_aware_balance", False)):
+            return False
+        if v1_cfg.get("eplb_trainer_mode", "static") == "micro_step":
+            self._warn_eplb_balance_once(
+                "micro_step_eplb_disables_edp_pack",
+                "Disabling EDPAwarePack because trainer.v1.eplb_trainer_mode='micro_step'.",
+            )
+            return False
+        return True
+
+    def _build_edp_aware_phase_batch(
+        self,
+        batch: KVBatchMeta,
+        *,
+        window_indices: list[list[int]],
+        worker_group,
+        mesh_name: str,
+        metrics: dict[str, Any],
+        logging_prefix: str,
+        base_extra_info: dict[str, Any],
+        is_update: bool = False,
+        global_mini_batch_sizes: list[int] | None = None,
+        global_mini_batch_padding_counts: list[int] | None = None,
+        expert_placement: torch.Tensor | None = None,
+    ) -> KVBatchMeta | None:
+        """Build a ragged-DP prepacked ``KVBatchMeta`` view for one phase via ``plan_edp_aware_pack``.
+
+        Missing route observations degrade to length packing. An incompatible execution contract
+        or invalid candidate instead returns None before any part of the phase is dispatched.
+        """
+        if not self._is_edp_aware_pack_enabled():
+            return None
+        is_fwd = not is_update
+        spec = self._get_phase_packing_spec(worker_group, mesh_name, forward_only=is_fwd)
+        # The planner moves individual trajectories, not atomic groups. Keep
+        # the worker's existing group-aware splitter if either side requests groups.
+        if spec is None or spec.force_group_size != 1 or base_extra_info.get("force_group_size", 1) != 1:
+            return None
+
+        def fallback(reason):
+            self._warn_eplb_balance_once(f"edp_pack_fallback_{logging_prefix}", f"Skipping {logging_prefix}: {reason}")
+            return None
+
+        flat = [i for window in window_indices for i in window]
+        if (
+            not window_indices
+            or any(not window for window in window_indices)
+            or (is_fwd and len(window_indices) != 1)
+            or len(batch.tags) != len(batch.keys)
+            or len(set(batch.keys)) != len(batch.keys)
+            or len(flat) != len(batch.keys)
+            or any(type(i) is not int or not 0 <= i < len(batch) for i in flat)
+            or len(set(flat)) != len(flat)
+        ):
+            return fallback("windows must partition the batch keys exactly once")
+        if is_update and (
+            global_mini_batch_sizes != [len(window) for window in window_indices]
+            or global_mini_batch_padding_counts
+            != [sum(bool(batch.tags[i].get("is_padding", False)) for i in window) for window in window_indices]
+        ):
+            return fallback("optimizer window sizes or padding counts do not match the batch")
+
+        ep_groups, skip_reason = self._get_worker_ep_groups(worker_group, mesh_name, allow_single_ep_group=True)
+        if ep_groups is None:
+            if skip_reason == "non_nested":
+                self._warn_eplb_balance_once(
+                    "non_nested_ep_topology",
+                    "Falling back to dense-only balancing because actor EP groups do not form an "
+                    "equal-sized disjoint partition of DP ranks.",
+                )
+                return None
+            # Dense / EP=1 path: treat each DP rank as a singleton EP group so FSDP2/HSDP/VeOmni
+            # sync_groups, BFD row compaction, and largest_first ordering apply universally.
+            dp_size = self._get_worker_data_parallel_size(worker_group, mesh_name)
+            if dp_size <= 1:
+                return None
+            ep_groups = [[d] for d in range(dp_size)]
+            ep_size = None
+        else:
+            ep_size = self._get_worker_ep_size(worker_group, mesh_name)
+            dp_size = sum(len(g) for g in ep_groups)
+            if dp_size <= 1:
+                return None
+        sync_groups = self._get_worker_sync_groups(worker_group, mesh_name, ep_groups, is_forward_only=is_fwd)
+
+        v1_cfg = self.config.trainer.get("v1") or {}
+        trainer_mode = str(v1_cfg.get("eplb_trainer_mode", "static"))
+        static_ep = ep_size if (trainer_mode == "static" and ep_size is not None and ep_size > 1) else None
+        num_seeds = int(v1_cfg.get("eplb_pack_num_seeds", 2))
+        refine_passes = int(v1_cfg.get("eplb_pack_refine_passes", 2))
+        moe_weight = float(v1_cfg.get("eplb_pack_moe_weight", 1.0))
+        layers = spec.replay_layers() if mesh_name == "actor" and ep_size and moe_weight > 0 else None
+        stage_splits = None
+        if layers is not None and spec.pp_layer_splits is not None:
+            # The wire format uses absolute decoder IDs; the planner indexes the
+            # compact routed axis. Keep the empty stages in the physical layout.
+            ordinal = {layer: i for i, layer in enumerate(layers)}
+            stage_splits = [[ordinal[layer] for layer in stage] for stage in spec.pp_layer_splits]
+        dp_local_ep_ranks = (
+            self._get_worker_dp_local_ep_ranks(worker_group, mesh_name)
+            if (trainer_mode == "static" and layers is not None)
+            else None
+        )
+
+        all_seqlens = [tag.get("seq_len") for tag in batch.tags]
+        if any(type(n) is not int or n < 0 for n in all_seqlens):
+            return fallback("missing or invalid trajectory length")
+        dp_ordered_global_indices: list[list[int]] = [[] for _ in range(dp_size)]
+        dp_local_mb_sizes: list[list[int]] = [[] for _ in range(dp_size)]
+        dp_local_prepacked_mbs: list[list[list[int]]] = [[] for _ in range(dp_size)]
+        window_plans = []
+        update_lengths, update_offsets = [], []
+
+        for w_idx, global_idxs in enumerate(window_indices):
+            w_seqlens = [all_seqlens[i] for i in global_idxs]
+            w_counts = None
+            placement = expert_placement
+            if layers is not None:
+                window = KVBatchMeta(
+                    keys=[batch.keys[i] for i in global_idxs],
+                    tags=[batch.tags[i] for i in global_idxs],
+                    partition_id=batch.partition_id,
+                    fields=batch.fields,
+                )
+                w_counts = self._fetch_eplb_expert_counts(
+                    window,
+                    num_layers=spec.num_layers,
+                    num_experts=spec.num_experts,
+                    routed_layer_ids=layers if len(layers) != spec.num_layers else None,
+                )
+                if w_counts is not None and len(layers) != spec.num_layers:
+                    w_counts = w_counts[:, list(layers), :]
+                    if placement is not None and placement.size(0) == spec.num_layers:
+                        placement = placement[list(layers)]
+            try:
+                plan = plan_edp_aware_pack(
+                    w_seqlens,
+                    w_counts,
+                    ep_groups,
+                    sync_groups=sync_groups,
+                    max_token_len=spec.max_token_len,
+                    num_layers=spec.num_layers,
+                    model_cost_spec=spec.model_cost_spec,
+                    cp_size=spec.sp_size,
+                    pp_size=spec.pp_size,
+                    vpp_group_size=spec.vpp_group_size,
+                    pp_layer_splits=stage_splits if w_counts is not None else None,
+                    static_ep_size=static_ep,
+                    expert_placement=placement,
+                    num_batches_divided_by=spec.num_batches_divided_by,
+                    min_num_micro_batch=spec.min_num_micro_batch,
+                    moe_weight_scale=moe_weight,
+                    is_forward_only=is_fwd,
+                    dp_local_ep_ranks=dp_local_ep_ranks,
+                    num_seeds=num_seeds,
+                    max_refine_passes=refine_passes,
+                    balance_row_order=True,
+                    seed=42 + w_idx,
+                )
+                spec.validate_cells(plan.cells, plan.num_rows, w_seqlens, dp_size)
+            except ValueError as exc:
+                return fallback(exc)
+
+            window_plans.append(plan)
+            dp_parts = plan.dp_partitions
+            mb_sizes = plan.micro_batch_sizes_per_dp
+            if is_update:
+                # The exact per-sequence MFU input, in the same DP-major order as
+                # the former worker gather. MP replicas never contribute twice.
+                update_lengths.append([w_seqlens[i] for part in dp_parts for i in part])
+                update_offsets.append(list(accumulate(map(len, dp_parts), initial=0)))
+            for d in range(dp_size):
+                dp_ordered_global_indices[d].extend(global_idxs[local_i] for local_i in dp_parts[d])
+                dp_local_mb_sizes[d].append(len(dp_parts[d]))
+                dp_local_prepacked_mbs[d].append(mb_sizes[d])
+
+        flat_order = [idx for part in dp_ordered_global_indices for idx in part]
+        dp_chunk_sizes = [len(part) for part in dp_ordered_global_indices]
+        phase_extra = dict(base_extra_info)
+        if is_update:
+            plan_id = 1 + uuid.uuid4().int % ((1 << 63) - 1)
+            phase_extra.update(
+                prepacked_update_id=plan_id,
+                prepacked_update_lengths=update_lengths,
+                prepacked_update_offsets=update_offsets,
+                global_mini_batch_sizes=global_mini_batch_sizes,
+                global_mini_batch_padding_counts=global_mini_batch_padding_counts,
+            )
+            dp_rank_extra_info = [
+                {
+                    "local_mini_batch_sizes": dp_local_mb_sizes[d],
+                    "local_prepacked_micro_batch_sizes": dp_local_prepacked_mbs[d],
+                    "prepacked_plan_version": 2,
+                    "prepacked_update_signature": update_shard_signature(
+                        plan_id,
+                        d,
+                        dp_size,
+                        phase_extra.get("epochs", 1),
+                        global_mini_batch_sizes,
+                        global_mini_batch_padding_counts,
+                        dp_local_prepacked_mbs[d],
+                        [all_seqlens[i] for i in dp_ordered_global_indices[d]],
+                    ),
+                }
+                for d in range(dp_size)
+            ]
+        else:
+            dp_rank_extra_info = [
+                {"prepacked_micro_batch_sizes": sizes[0], "prepacked_plan_version": 1}
+                for sizes in dp_local_prepacked_mbs
+            ]
+        phase_extra["prepacked_plan_required"] = True
+        phase_extra[BatchData.DP_CHUNK_SIZES_KEY] = dp_chunk_sizes
+        phase_extra[BatchData.DP_RANK_EXTRA_INFO_KEY] = dp_rank_extra_info
+
+        phase_batch = KVBatchMeta(
+            keys=[batch.keys[i] for i in flat_order],
+            tags=[batch.tags[i] for i in flat_order],
+            partition_id=batch.partition_id,
+            fields=batch.fields,
+            extra_info=phase_extra,
+        )
+
+        # Aggregate metrics across windows in this phase
+        agg: dict[str, list[float]] = defaultdict(list)
+        for plan in window_plans:
+            for k, v in log_edp_aware_pack_metrics(plan, prefix=logging_prefix).items():
+                agg[k].append(v)
+        for k, vals in agg.items():
+            metrics[k] = sum(vals) if k.endswith("/plan_ms") else sum(vals) / len(vals)
+
+        return phase_batch
+
+    @staticmethod
     def _get_global_mini_batch_layout(batch: KVBatchMeta, mini_batch_size: int) -> dict[str, list[int]]:
         """Coalesce balancing units into full or final partial optimizer mini-batches."""
         layout = batch.extra_info[_MINIBATCH_LAYOUT_KEY]
@@ -1665,6 +2189,12 @@ class PPOTrainer(ABC):
         mode = self._get_mini_batch_mode()
         unit_count = self._get_balance_unit_size()
         shuffle_seed = self._get_shuffle_seed()
+        actor_pack = (
+            self._get_phase_packing_spec(self.actor_rollout_wg, "actor", forward_only=False)
+            if self._is_edp_aware_pack_enabled()
+            else None
+        )
+        stratify = actor_pack is not None and actor_pack.force_group_size == 1
 
         if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
             mini_batch_sizes = [self._get_model_mini_batch_size(model) for model in self._get_active_model_configs()]
@@ -1675,7 +2205,7 @@ class PPOTrainer(ABC):
             if self._use_worker_side_shuffle():
                 batch.extra_info.pop(_MINIBATCH_LAYOUT_KEY, None)
                 global_seqlen_lst = torch.tensor([tag["seq_len"] for tag in batch.tags], dtype=torch.int64)
-                workload_lst = calculate_workload(global_seqlen_lst)
+                workload_lst = calculate_workload(global_seqlen_lst, hidden_size=self._get_actor_hidden_size())
                 global_partition_lst = get_seqlen_balanced_partitions(
                     workload_lst, k_partitions=dp_size, equal_size=True
                 )
@@ -1694,7 +2224,14 @@ class PPOTrainer(ABC):
                 raise ValueError(
                     f"fixed_trajectory balancing unit size {unit_count} must be divisible by actor dp_size={dp_size}"
                 )
-            units = build_balancing_units([[i] for i in range(len(batch))], unit_count, shuffle_seed=shuffle_seed)
+            strat_lengths = [int(tag["seq_len"]) for tag in batch.tags] if stratify else None
+            units = build_balancing_units(
+                [[i] for i in range(len(batch))],
+                unit_count,
+                shuffle_seed=shuffle_seed,
+                group_lengths=strat_lengths,
+                stratum_block_size=dp_size,
+            )
             pad_sizes = [sum(bool(batch.tags[index].get("is_padding", False)) for index in unit) for unit in units]
         else:
             uid_to_indices = defaultdict(list)
@@ -1707,7 +2244,17 @@ class PPOTrainer(ABC):
             if not uid_to_indices:
                 raise ValueError("The sampled train batch contains no materialized UID groups")
             unit_count = unit_count or len(uid_to_indices)
-            units = build_balancing_units(list(uid_to_indices.values()), unit_count, shuffle_seed=shuffle_seed)
+            uid_groups = list(uid_to_indices.values())
+            strat_lengths = (
+                [sum(int(batch.tags[i]["seq_len"]) for i in grp) for grp in uid_groups] if stratify else None
+            )
+            units = build_balancing_units(
+                uid_groups,
+                unit_count,
+                shuffle_seed=shuffle_seed,
+                group_lengths=strat_lengths,
+                stratum_block_size=dp_size,
+            )
 
             batch_multiple = self._get_minibatch_padding_multiple(dp_size)
             pad_sizes = [(-len(unit)) % batch_multiple for unit in units]
@@ -1719,7 +2266,7 @@ class PPOTrainer(ABC):
                 next_padding_index += pad_size
 
         global_seqlen_lst = torch.tensor([tag["seq_len"] for tag in batch.tags], dtype=torch.int64)
-        workload_lst = calculate_workload(global_seqlen_lst)
+        workload_lst = calculate_workload(global_seqlen_lst, hidden_size=self._get_actor_hidden_size())
         global_partition_lst = get_unit_balanced_partitions(workload_lst, units, k_partitions=dp_size)
 
         batch.extra_info[_MINIBATCH_LAYOUT_KEY] = {
@@ -1751,14 +2298,23 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
-        batch.extra_info.update(
-            {
-                "calculate_entropy": True,
-                "compute_loss": False,
-                "temperature": self.config.actor_rollout_ref.rollout.temperature,
-            }
+        phase_extra = {
+            "calculate_entropy": True,
+            "compute_loss": False,
+            "temperature": self.config.actor_rollout_ref.rollout.temperature,
+        }
+        phase_batch = self._build_edp_aware_phase_batch(
+            batch,
+            window_indices=[list(range(len(batch)))],
+            worker_group=self.actor_rollout_wg,
+            mesh_name="actor",
+            metrics=metrics,
+            logging_prefix="edp_pack/old_log_prob",
+            base_extra_info={**(batch.extra_info or {}), **phase_extra},
+            is_update=False,
         )
-        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
+        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, phase_extra)
+        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(dispatch_batch)
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
@@ -1808,11 +2364,23 @@ class PPOTrainer(ABC):
         }
         if self.ref_in_actor:
             metadata["no_lora_adapter"] = True
-        batch.extra_info.update(metadata)
+        ref_wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
+        ref_mesh = "actor" if self.ref_in_actor else "ref"
+        phase_batch = self._build_edp_aware_phase_batch(
+            batch,
+            window_indices=[list(range(len(batch)))],
+            worker_group=ref_wg,
+            mesh_name=ref_mesh,
+            metrics=metrics,
+            logging_prefix="edp_pack/ref_log_prob",
+            base_extra_info={**(batch.extra_info or {}), **metadata},
+            is_update=False,
+        )
+        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, metadata)
         if self.ref_in_actor:
-            output = self.actor_rollout_wg.compute_log_prob(batch)
+            output = self.actor_rollout_wg.compute_log_prob(dispatch_batch)
         else:
-            output = self.ref_policy_wg.compute_ref_log_prob(batch)
+            output = self.ref_policy_wg.compute_ref_log_prob(dispatch_batch)
         assert len(output) == len(batch)
 
         # 2. write ref_log_prob and entropy back to TransferQueue
@@ -1972,9 +2540,44 @@ class PPOTrainer(ABC):
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        batch.extra_info.update(extra_info)
+        phase_batch = None
+        if (
+            _MINIBATCH_LAYOUT_KEY in batch.extra_info
+            and self._is_edp_aware_pack_enabled()
+            and not self._use_worker_side_shuffle()
+        ):
+            mb_layout = self._get_global_mini_batch_layout(
+                batch, self._get_model_mini_batch_size(self.config.actor_rollout_ref.actor)
+            )
+            dp_size = self._get_worker_data_parallel_size(self.actor_rollout_wg, "actor")
+            local_total = len(batch) // dp_size
+            window_indices: list[list[int]] = []
+            local_offset = 0
+            for global_mb_size in mb_layout["global_mini_batch_sizes"]:
+                local_mb_size = global_mb_size // dp_size
+                window_indices.append(
+                    [
+                        d * local_total + pos
+                        for d in range(dp_size)
+                        for pos in range(local_offset, local_offset + local_mb_size)
+                    ]
+                )
+                local_offset += local_mb_size
+            phase_batch = self._build_edp_aware_phase_batch(
+                batch,
+                window_indices=window_indices,
+                worker_group=self.actor_rollout_wg,
+                mesh_name="actor",
+                metrics=metrics,
+                logging_prefix="edp_pack/update_actor",
+                base_extra_info={**(batch.extra_info or {}), **extra_info},
+                is_update=True,
+                global_mini_batch_sizes=mb_layout["global_mini_batch_sizes"],
+                global_mini_batch_padding_counts=mb_layout["global_mini_batch_padding_counts"],
+            )
 
-        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
+        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, extra_info)
+        output: TensorDict = self.actor_rollout_wg.update_actor(dispatch_batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)

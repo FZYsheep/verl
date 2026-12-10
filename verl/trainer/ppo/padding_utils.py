@@ -139,6 +139,11 @@ def construct_minimal_padding_template(
         template_sample["routed_experts"] = routed_experts
     else:
         template_sample.pop("routed_experts", None)
+    routed_expert_counts = template_sample.get("routed_expert_counts")
+    if isinstance(routed_expert_counts, torch.Tensor):
+        template_sample["routed_expert_counts"] = torch.zeros_like(routed_expert_counts)
+    else:
+        template_sample.pop("routed_expert_counts", None)
 
     # Padding flag is deployed to protect metrics calculation (e.g. response length, score, reward).
     template_tag.update(
