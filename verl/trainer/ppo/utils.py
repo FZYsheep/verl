@@ -114,6 +114,27 @@ def need_critic(config: DictConfig) -> bool:
 
 EP_SUPPORTED_STRATEGIES = ("megatron", "veomni", "torchtitan", "automodel", "fsdp_turbo")
 EPLB_TRAINER_MODES = ("static", "step", "micro_step")
+EPLB_PACK_MODES = ("auto", "off", "lightweight", "full")
+EPLB_COST_CALIBRATION_KEYS = ("c_lin_fwd", "c_lin_train", "moe_hw_fwd", "moe_hw_train")
+
+
+def resolve_eplb_pack_mode(v1_config: dict | DictConfig | None) -> str:
+    """Resolve effective EDPAwarePack mode into one of ``'off'``, ``'lightweight'``, ``'full'``.
+
+    When ``eplb_pack_mode == 'auto'`` (default), preserves legacy semantics:
+    ``eplb_aware_balance=False`` -> ``'off'``; ``eplb_aware_balance=True`` with
+    ``eplb_pack_moe_weight <= 0`` -> ``'lightweight'``; otherwise ``'full'``.
+    Explicit ``'off'`` / ``'lightweight'`` / ``'full'`` overrides ``eplb_aware_balance``.
+    """
+    cfg = v1_config or {}
+    mode = cfg.get("eplb_pack_mode", "auto")
+    if mode is None:
+        mode = "auto"
+    if mode == "auto":
+        if not bool(cfg.get("eplb_aware_balance", False)):
+            return "off"
+        return "lightweight" if float(cfg.get("eplb_pack_moe_weight", 1.0)) <= 0.0 else "full"
+    return str(mode)
 
 
 def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
@@ -125,6 +146,34 @@ def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
     eplb_trainer_mode = v1_config.get("eplb_trainer_mode", "static")
     if eplb_trainer_mode not in EPLB_TRAINER_MODES:
         raise ValueError(f"trainer.v1.eplb_trainer_mode must be one of {EPLB_TRAINER_MODES}, got {eplb_trainer_mode!r}")
+    eplb_pack_mode = v1_config.get("eplb_pack_mode", "auto")
+    if eplb_pack_mode is not None and eplb_pack_mode not in EPLB_PACK_MODES:
+        raise ValueError(f"trainer.v1.eplb_pack_mode must be one of {EPLB_PACK_MODES}, got {eplb_pack_mode!r}")
+    stratify_cfg = v1_config.get("eplb_stratify_minibatch", None)
+    if stratify_cfg is not None and not isinstance(stratify_cfg, bool):
+        raise ValueError(
+            f"trainer.v1.eplb_stratify_minibatch must be a bool or null, got {stratify_cfg!r}"
+        )
+    cal_cfg = v1_config.get("eplb_pack_cost_calibration", None)
+    if cal_cfg is not None:
+        if not isinstance(cal_cfg, dict | DictConfig):
+            raise ValueError(
+                f"trainer.v1.eplb_pack_cost_calibration must be a mapping or null, got {type(cal_cfg).__name__}"
+            )
+        for k, v in cal_cfg.items():
+            if k not in EPLB_COST_CALIBRATION_KEYS:
+                raise ValueError(
+                    f"Unknown key {k!r} in trainer.v1.eplb_pack_cost_calibration; "
+                    f"allowed keys are {EPLB_COST_CALIBRATION_KEYS}"
+                )
+            if v is not None and (
+                isinstance(v, bool)
+                or not isinstance(v, int | float)
+                or not (math.isfinite(v) and v >= 0.0)
+            ):
+                raise ValueError(
+                    f"trainer.v1.eplb_pack_cost_calibration.{k} must be a finite float >= 0.0 or null, got {v!r}"
+                )
     pack_num_seeds = v1_config.get("eplb_pack_num_seeds", 2)
     if isinstance(pack_num_seeds, bool) or not isinstance(pack_num_seeds, int) or pack_num_seeds < 1:
         raise ValueError(f"trainer.v1.eplb_pack_num_seeds must be an integer >= 1, got {pack_num_seeds!r}")
@@ -138,7 +187,7 @@ def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
         or not (math.isfinite(pack_moe_weight) and pack_moe_weight >= 0.0)
     ):
         raise ValueError(f"trainer.v1.eplb_pack_moe_weight must be a finite float >= 0.0, got {pack_moe_weight!r}")
-    eplb_aware = bool(v1_config.get("eplb_aware_balance", False))
+    eplb_aware = resolve_eplb_pack_mode(v1_config) != "off"
     actor_strategy = config.actor_rollout_ref.actor.get("strategy", None)
     if (
         eplb_aware

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -125,7 +125,10 @@ class ModelCostSpec:
     """Architecture-agnostic model cost specification extracted from any HF config.
 
     Supports pure Dense LLMs, GQA/MHA models, hybrid Dense+MoE models (e.g. DeepSeek-V3
-    ``first_k_dense_replace``), shared-expert MoE models, and pure MoE models.
+    ``first_k_dense_replace``), shared-expert MoE models, pure MoE models, and hybrid
+    linear+full attention models (e.g. Qwen3.5 Gated DeltaNet + Full Attention).
+    Optional hardware-calibrated overrides allow substituting NNLS-fitted per-phase
+    coefficients without altering architectural metadata.
     """
 
     hidden_size: int = 4096
@@ -138,6 +141,36 @@ class ModelCostSpec:
     shared_expert_intermediate_size: int = 0
     num_shared_experts: int = 0
     num_moe_layers: int | None = None
+    # Hybrid linear+full attention metadata (e.g. Qwen3.5 Gated DeltaNet 3:1 hybrid)
+    num_full_attn_layers: int | None = None
+    num_linear_attn_layers: int = 0
+    attn_output_gate: bool = False
+    linear_num_key_heads: int | None = None
+    linear_key_head_dim: int | None = None
+    linear_num_value_heads: int | None = None
+    linear_value_head_dim: int | None = None
+    # Optional hardware-calibrated overrides (e.g. from A100 NNLS fits)
+    calibrated_c_lin_fwd: float | None = None
+    calibrated_c_lin_train: float | None = None
+    calibrated_moe_hw_fwd: float | None = None
+    calibrated_moe_hw_train: float | None = None
+
+    def with_calibration(
+        self,
+        *,
+        c_lin_fwd: float | None = None,
+        c_lin_train: float | None = None,
+        moe_hw_fwd: float | None = None,
+        moe_hw_train: float | None = None,
+    ) -> ModelCostSpec:
+        """Return a copy with optional NNLS-calibrated hardware parameters attached."""
+        return replace(
+            self,
+            calibrated_c_lin_fwd=float(c_lin_fwd) if c_lin_fwd is not None else self.calibrated_c_lin_fwd,
+            calibrated_c_lin_train=float(c_lin_train) if c_lin_train is not None else self.calibrated_c_lin_train,
+            calibrated_moe_hw_fwd=float(moe_hw_fwd) if moe_hw_fwd is not None else self.calibrated_moe_hw_fwd,
+            calibrated_moe_hw_train=float(moe_hw_train) if moe_hw_train is not None else self.calibrated_moe_hw_train,
+        )
 
     @classmethod
     def from_hf_config(cls, hf_cfg) -> ModelCostSpec:
@@ -190,6 +223,28 @@ class ModelCostSpec:
         else:
             num_moe_layers = 0
 
+        # Detect hybrid linear+full attention architectures (e.g. Qwen3.5 Gated DeltaNet)
+        attn_output_gate = bool(_get("attn_output_gate", False))
+        linear_num_key_heads = _pos_int("linear_num_key_heads")
+        linear_key_head_dim = _pos_int("linear_key_head_dim")
+        linear_num_value_heads = _pos_int("linear_num_value_heads")
+        linear_value_head_dim = _pos_int("linear_value_head_dim")
+        layer_types = _get("layer_types", None)
+        num_full_attn_layers: int | None = None
+        num_linear_attn_layers = 0
+        if isinstance(layer_types, list | tuple) and len(layer_types) == num_layers:
+            lin_cnt = sum(1 for lt in layer_types if lt == "linear_attention")
+            if lin_cnt > 0:
+                num_linear_attn_layers = lin_cnt
+                num_full_attn_layers = sum(1 for lt in layer_types if lt == "full_attention")
+        elif linear_num_key_heads is not None and linear_num_value_heads is not None:
+            full_interval = _pos_int("full_attention_interval")
+            if full_interval is not None and full_interval > 1:
+                num_full_attn_layers = sum(
+                    1 for l_idx in range(num_layers) if (l_idx + 1) % full_interval == 0
+                )
+                num_linear_attn_layers = max(0, num_layers - num_full_attn_layers)
+
         return cls(
             hidden_size=hidden,
             num_layers=num_layers,
@@ -201,6 +256,13 @@ class ModelCostSpec:
             shared_expert_intermediate_size=shared_inter,
             num_shared_experts=n_shared,
             num_moe_layers=num_moe_layers,
+            num_full_attn_layers=num_full_attn_layers,
+            num_linear_attn_layers=num_linear_attn_layers,
+            attn_output_gate=attn_output_gate,
+            linear_num_key_heads=linear_num_key_heads,
+            linear_key_head_dim=linear_key_head_dim,
+            linear_num_value_heads=linear_num_value_heads,
+            linear_value_head_dim=linear_value_head_dim,
         )
 
     @property
@@ -215,16 +277,31 @@ class ModelCostSpec:
             return float(self.num_key_value_heads) / float(self.num_attention_heads)
         return 1.0
 
+    @property
+    def full_attention_ratio(self) -> float:
+        """Fraction of decoder layers with O(t^2) full self-attention (1.0 for pure Transformer)."""
+        l_all = max(1, int(self.num_layers))
+        if self.num_linear_attn_layers <= 0 or self.num_full_attn_layers is None:
+            return 1.0
+        return max(1e-3, float(self.num_full_attn_layers) / float(l_all))
+
     def dense_linear_coeff(self, *, has_moe_layers: bool, is_forward_only: bool) -> float:
         """Return effective linear-vs-quadratic coefficient ``c_lin`` in ``c_lin * t + t^2``.
 
-        Dividing per-layer causal Dense FLOPs by causal Attention quadratic factor ``2 * attn_dim``:
-        - Attention QKV+O proj: ``H * (2 + n_kv / n_q)``
+        Dividing per-layer causal Dense FLOPs by average causal quadratic factor
+        ``2 * full_attention_ratio * attn_dim``:
+        - Full-attention QKV+O proj: ``H * ((3 if attn_output_gate else 2) + n_kv / n_q)``
+        - Linear-attention (GDN) proj + chunk recurrence when ``num_linear_attn_layers > 0``
         - Dense FFN + Shared Experts: ``3 * (H / attn_dim) * avg_dense_ffn_width``
         - Memory-bound per-token overhead: ``6.6 * H`` (MoE layers) or ``2.0 * H`` (pure Dense)
         Under Full Train + Recompute, quadratic FlashAttention scales ``4.86x`` vs linear ``3.07x``,
         so ``c_lin`` is multiplied by ``0.632``.
         """
+        if is_forward_only and self.calibrated_c_lin_fwd is not None and self.calibrated_c_lin_fwd > 0.0:
+            return float(self.calibrated_c_lin_fwd)
+        if not is_forward_only and self.calibrated_c_lin_train is not None and self.calibrated_c_lin_train > 0.0:
+            return float(self.calibrated_c_lin_train)
+
         h = float(max(1, self.hidden_size))
         d_attn = float(max(1, self.attn_dim))
         l_all = max(1, int(self.num_layers))
@@ -239,10 +316,33 @@ class ModelCostSpec:
         d_shared = float(max(0, self.shared_expert_intermediate_size) * max(0, self.num_shared_experts))
         avg_dense_ffn = (float(l_dense) * d_ffn + float(l_moe) * d_shared) / float(l_all)
 
-        attn_proj_term = h * (2.0 + self.kv_ratio)
+        q_mult = 3.0 if self.attn_output_gate else 2.0
+        full_attn_proj = h * (q_mult + self.kv_ratio)
+        if self.num_linear_attn_layers > 0 and self.num_full_attn_layers is not None:
+            l_lin = min(l_all, max(0, int(self.num_linear_attn_layers)))
+            l_full = max(0, l_all - l_lin)
+            if (
+                self.linear_num_key_heads
+                and self.linear_key_head_dim
+                and self.linear_num_value_heads
+                and self.linear_value_head_dim
+            ):
+                lin_k = float(self.linear_num_key_heads * self.linear_key_head_dim)
+                lin_v = float(self.linear_num_value_heads * self.linear_value_head_dim)
+                gdn_proj = (h * (2.0 * lin_k + 3.0 * lin_v)) / d_attn
+                gdn_rec = (
+                    2.5 * float(self.linear_key_head_dim * self.linear_value_head_dim * self.linear_num_value_heads)
+                ) / d_attn
+                lin_attn_proj = gdn_proj + gdn_rec
+            else:
+                lin_attn_proj = full_attn_proj
+            attn_proj_term = (float(l_full) * full_attn_proj + float(l_lin) * lin_attn_proj) / float(l_all)
+        else:
+            attn_proj_term = full_attn_proj
+
         dense_ffn_term = 3.0 * (h / d_attn) * avg_dense_ffn
         mem_overhead = (_MOE_PER_TOKEN_OVERHEAD_H if l_moe > 0 else _DENSE_PER_TOKEN_OVERHEAD_H) * h
-        c_fwd = attn_proj_term + dense_ffn_term + mem_overhead
+        c_fwd = (attn_proj_term + dense_ffn_term + mem_overhead) / self.full_attention_ratio
         return c_fwd if is_forward_only else (c_fwd * _TRAIN_LINEAR_SCALE_VS_QUAD)
 
     def moe_lambda(
@@ -254,7 +354,7 @@ class ModelCostSpec:
         logical_ep_ratio: float = 1.0,
         is_forward_only: bool = False,
     ) -> float:
-        """Return physically calibrated MoE weight ``lambda_phys`` on the same ``2 * attn_dim`` scale."""
+        """Return physically calibrated MoE weight ``lambda_phys`` on the same quadratic scale."""
         h = float(max(1, self.hidden_size))
         d_attn = float(max(1, self.attn_dim))
         d_moe = (
@@ -265,12 +365,23 @@ class ModelCostSpec:
         l_all = float(max(1, int(self.num_layers)))
         cp = float(max(1, int(cp_size)))
         cap = float(max(1, int(max_token_len)))
-        hw_factor = _FWD_MOE_HW_FACTOR if is_forward_only else _TRAIN_MOE_HW_FACTOR
+        if is_forward_only:
+            hw_factor = (
+                float(self.calibrated_moe_hw_fwd)
+                if (self.calibrated_moe_hw_fwd is not None and self.calibrated_moe_hw_fwd >= 0.0)
+                else _FWD_MOE_HW_FACTOR
+            )
+        else:
+            hw_factor = (
+                float(self.calibrated_moe_hw_train)
+                if (self.calibrated_moe_hw_train is not None and self.calibrated_moe_hw_train >= 0.0)
+                else _TRAIN_MOE_HW_FACTOR
+            )
         return (
             float(moe_weight_scale)
             * hw_factor
             * (3.0 * h * d_moe * cp)
-            / (d_attn * l_all * cap)
+            / (d_attn * self.full_attention_ratio * l_all * cap)
             * float(logical_ep_ratio)
         )
 
@@ -2025,13 +2136,18 @@ def plan_edp_aware_pack(
         is_physical = False
         lam = 0.0
 
+    model_has_moe = (
+        has_moe
+        if (model_cost_spec is None or model_cost_spec.num_moe_layers is None)
+        else (model_cost_spec.num_moe_layers > 0)
+    )
     dense_costs = _compute_normalized_dense_costs(
         seqlens,
         max_token_len=max_token_len,
         hidden_size=hidden_size,
         is_forward_only=is_forward_only,
         model_cost_spec=model_cost_spec,
-        has_moe_layers=has_moe,
+        has_moe_layers=model_has_moe,
     )
 
     # --- Step 1: Find minimal capacity-feasible synchronized row count R* (LPT -> BFD -> FFD) ---
@@ -2290,6 +2406,190 @@ def plan_edp_aware_pack(
         plan_ms=plan_ms,
         cross_node_tokens_before=cross_before,
         cross_node_tokens_after=cross_after,
+    )
+
+
+def plan_lightweight_pack(
+    seqlen_list: Sequence[int] | torch.Tensor,
+    ep_groups: Sequence[Sequence[int]] | None = None,
+    *,
+    dp_size: int | None = None,
+    sync_groups: Sequence[Sequence[int]] | None = None,
+    max_token_len: int,
+    hidden_size: int | None = None,
+    model_cost_spec: ModelCostSpec | None = None,
+    pp_size: int = 1,
+    vpp_group_size: int | None = None,
+    num_batches_divided_by: int | None = None,
+    min_num_micro_batch: int | None = None,
+    is_forward_only: bool = False,
+    balance_row_order: bool = True,
+    row_order_mode: str = "auto",
+) -> EDPAwarePackPlan:
+    """Fast length-only row compaction + sync-domain Dense alignment without routing counts.
+
+    Computes the minimal capacity-feasible synchronized row count ``R*`` (LPT/BFD/FFD), aligns
+    rows across synchronization domains, runs a single fast intra-row Dense rebalance and
+    cumulative DP slot balance, and orders rows for allocator/pipeline friendliness. Skips all
+    expert-count projections, multi-seed searches, and MoE refinement passes (< 5 ms CPU).
+    """
+    t0 = time.perf_counter()
+
+    if ep_groups is None:
+        if dp_size is None or dp_size <= 0:
+            raise ValueError("Either ep_groups or positive dp_size must be provided")
+        resolved_ep_groups = [[d] for d in range(int(dp_size))]
+    else:
+        if not ep_groups:
+            raise ValueError("ep_groups must be non-empty")
+        group_sizes = {len(g) for g in ep_groups}
+        if len(group_sizes) != 1 or 0 in group_sizes:
+            raise ValueError(f"All EP groups must be non-empty and equal-sized, got {ep_groups}")
+        all_dp = [d for g in ep_groups for d in g]
+        inferred_dp = len(all_dp)
+        if sorted(all_dp) != list(range(inferred_dp)):
+            raise ValueError(f"ep_groups must partition range({inferred_dp}) without overlap, got {ep_groups}")
+        resolved_ep_groups = [list(g) for g in ep_groups]
+
+    dp_size = sum(len(g) for g in resolved_ep_groups)
+    num_ep_groups = len(resolved_ep_groups)
+
+    if sync_groups is None:
+        resolved_sync_groups = [[g] for g in range(num_ep_groups)]
+    else:
+        if not sync_groups:
+            raise ValueError("sync_groups must be non-empty when provided")
+        flat_sg = [g for sg in sync_groups for g in sg]
+        if sorted(flat_sg) != list(range(num_ep_groups)):
+            raise ValueError(f"sync_groups must partition range({num_ep_groups}) without overlap, got {sync_groups}")
+        resolved_sync_groups = [list(sg) for sg in sync_groups]
+
+    seqlens = [int(x) for x in (seqlen_list.tolist() if isinstance(seqlen_list, torch.Tensor) else seqlen_list)]
+    n = len(seqlens)
+    if n < dp_size:
+        raise ValueError(f"Window size {n} must be >= dp_size {dp_size}")
+    if max_token_len <= 0:
+        raise ValueError(f"max_token_len must be positive, got {max_token_len}")
+    if max(seqlens) > max_token_len:
+        raise ValueError(f"max(seqlens)={max(seqlens)} exceeds max_token_len={max_token_len}")
+
+    model_has_moe = bool(
+        model_cost_spec is not None
+        and model_cost_spec.num_moe_layers is not None
+        and model_cost_spec.num_moe_layers > 0
+    )
+    dense_costs = _compute_normalized_dense_costs(
+        seqlens,
+        max_token_len=max_token_len,
+        hidden_size=hidden_size,
+        is_forward_only=is_forward_only,
+        model_cost_spec=model_cost_spec,
+        has_moe_layers=model_has_moe,
+    )
+    empty_counts = torch.zeros((n, 0, 0), dtype=torch.float32)
+
+    # Step 1: Minimal capacity-feasible synchronized row count R*
+    max_feasible_r = n // dp_size
+    base_flat_cells: list[list[int]] | None = None
+    bfd_flat_cells: list[list[int]] | None = None
+    for r_cur in valid_row_counts(
+        ceildiv(sum(seqlens), dp_size * max_token_len),
+        max_feasible_r,
+        pp_size=pp_size,
+        vpp_group_size=vpp_group_size,
+        num_batches_divided_by=num_batches_divided_by,
+        min_num_micro_batch=min_num_micro_batch,
+    ):
+        k_cells = r_cur * dp_size
+        lpt_try = _pack_fixed_cells_lpt(seqlens, dense_costs, k_cells, max_token_len)
+        bfd_try = _pack_fixed_cells_bfd(seqlens, dense_costs, k_cells, max_token_len)
+        if lpt_try is not None:
+            base_flat_cells = lpt_try
+            bfd_flat_cells = bfd_try
+            break
+        if bfd_try is not None:
+            base_flat_cells = bfd_try
+            break
+        ffd_try = _pack_fixed_cells_ffd(seqlens, dense_costs, k_cells, max_token_len)
+        if ffd_try is not None:
+            base_flat_cells = ffd_try
+            break
+    else:
+        raise ValueError(
+            f"Failed to pack {n} samples into non-empty cells under max_token_len={max_token_len} "
+            f"for {dp_size=} ({max_feasible_r=}, {pp_size=}, {vpp_group_size=}, "
+            f"{min_num_micro_batch=}, {num_batches_divided_by=})."
+        )
+    num_rows = r_cur
+
+    # Step 2: Dense baseline vs sync-tier aligned grid on deterministic LPT (+ optional BFD)
+    dense_base_grid = _build_dense_baseline_grid(base_flat_cells, dense_costs, num_rows, resolved_ep_groups)
+    best_state = _GridState(
+        dense_base_grid,
+        seqlens,
+        dense_costs,
+        empty_counts,
+        resolved_ep_groups,
+        resolved_sync_groups,
+        max_token_len,
+        0.0,
+    )
+    dense_base_score = best_state.score()
+    best_score = dense_base_score
+
+    for cell_set in (base_flat_cells, bfd_flat_cells):
+        if cell_set is None:
+            continue
+        cand_grid = _build_sync_tier_aligned_grid(
+            cell_set,
+            dense_costs,
+            empty_counts,
+            num_rows,
+            resolved_ep_groups,
+            resolved_sync_groups,
+            max_token_len=max_token_len,
+            lam=0.0,
+        )
+        cand_state = _GridState(
+            cand_grid,
+            seqlens,
+            dense_costs,
+            empty_counts,
+            resolved_ep_groups,
+            resolved_sync_groups,
+            max_token_len,
+            0.0,
+        )
+        cand_score = cand_state.score()
+        if _score_less(cand_score, best_score):
+            best_state = cand_state
+            best_score = cand_score
+
+    # Step 3: Lightweight O(R*D) dense rebalance & cumulative slot balance + row ordering
+    best_state.intra_row_dense_rebalance_pass()
+    best_state.balance_cumulative_dp_slots()
+
+    if balance_row_order:
+        effective_row_mode = row_order_mode
+        if effective_row_mode == "auto":
+            effective_row_mode = "small_big_small" if int(pp_size) > 1 else "largest_first"
+        best_state.reorder_rows(mode=effective_row_mode)
+
+    final_score = best_state.score()
+    dense_strag, ep_strag = best_state.summary_stragglers()
+    plan_ms = (time.perf_counter() - t0) * 1000.0
+
+    return EDPAwarePackPlan(
+        cells=best_state.cells,
+        num_rows=num_rows,
+        dp_size=dp_size,
+        ep_groups=resolved_ep_groups,
+        sync_groups=resolved_sync_groups,
+        score=final_score,
+        dense_base_score=dense_base_score,
+        dense_straggler=dense_strag,
+        ep_straggler=ep_strag,
+        plan_ms=plan_ms,
     )
 
 

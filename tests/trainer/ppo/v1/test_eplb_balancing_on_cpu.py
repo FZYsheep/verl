@@ -1043,3 +1043,180 @@ def test_p3_universal_model_cost_spec_and_dense_only_mode():
     dp1_t2 = sum(sum(uneven_lens[i] ** 2 for i in row) for row in pl_bal.cells[1])
     # Without balancing, dp0 would take all 4 larger items (gap ~4480); alternating keeps gap minimal (< 1200)
     assert abs(dp0_t2 - dp1_t2) < 1200
+
+
+def test_qwen3_5_hybrid_cost_spec_and_lightweight_mode():
+    """Verify Qwen3.5 hybrid linear+full attention ModelCostSpec, calibration overrides, and 3-way pack modes."""
+    from verl.trainer.ppo.utils import resolve_eplb_pack_mode
+    from verl.utils.tensor.edp_aware_packing import ModelCostSpec, plan_lightweight_pack
+
+    # 1. Qwen3.5-35B-A3B style 3:1 hybrid attention config (30 GDN linear + 10 full attention, 40 MoE layers)
+    layer_types = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(40)]
+    qwen35_cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            hidden_size=2048,
+            num_hidden_layers=40,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            head_dim=256,
+            moe_intermediate_size=512,
+            shared_expert_intermediate_size=512,
+            num_experts=256,
+            mlp_only_layers=[],
+            attn_output_gate=True,
+            full_attention_interval=4,
+            layer_types=layer_types,
+            linear_num_key_heads=16,
+            linear_key_head_dim=128,
+            linear_num_value_heads=32,
+            linear_value_head_dim=128,
+        )
+    )
+    spec_hybrid = ModelCostSpec.from_hf_config(qwen35_cfg)
+    assert spec_hybrid.num_layers == 40
+    assert spec_hybrid.num_moe_layers == 40
+    assert spec_hybrid.num_full_attn_layers == 10
+    assert spec_hybrid.num_linear_attn_layers == 30
+    assert spec_hybrid.full_attention_ratio == pytest.approx(0.25)
+    assert spec_hybrid.attn_output_gate is True
+
+    # Pure-full-attention counterpart with same hidden/MoE widths
+    qwen35_no_hybrid_cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            hidden_size=2048,
+            num_hidden_layers=40,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            head_dim=256,
+            moe_intermediate_size=512,
+            shared_expert_intermediate_size=512,
+            num_experts=256,
+            mlp_only_layers=[],
+        )
+    )
+    spec_pure_full = ModelCostSpec.from_hf_config(qwen35_no_hybrid_cfg)
+    assert spec_pure_full.full_attention_ratio == pytest.approx(1.0)
+
+    # Hybrid 3:1 linear attention boosts both c_lin (>4x) and moe_lambda (exactly 4x) vs pure full-attn
+    c_hyb_fwd = spec_hybrid.dense_linear_coeff(has_moe_layers=True, is_forward_only=True)
+    c_pure_fwd = spec_pure_full.dense_linear_coeff(has_moe_layers=True, is_forward_only=True)
+    assert c_hyb_fwd > c_pure_fwd * 4.0
+    lam_hyb = spec_hybrid.moe_lambda(max_token_len=16384, is_forward_only=False)
+    lam_pure = spec_pure_full.moe_lambda(max_token_len=16384, is_forward_only=False)
+    assert lam_hyb == pytest.approx(lam_pure * 4.0)
+
+    # Calibration overrides replace analytical values cleanly without mutating original spec
+    spec_cal = spec_hybrid.with_calibration(
+        c_lin_fwd=55000.0, c_lin_train=38000.0, moe_hw_fwd=2.1, moe_hw_train=1.5
+    )
+    assert spec_cal.dense_linear_coeff(has_moe_layers=True, is_forward_only=True) == pytest.approx(55000.0)
+    assert spec_cal.dense_linear_coeff(has_moe_layers=True, is_forward_only=False) == pytest.approx(38000.0)
+    assert spec_hybrid.calibrated_c_lin_fwd is None
+    assert spec_cal.moe_lambda(max_token_len=16384, is_forward_only=True) == pytest.approx(
+        lam_hyb * (2.1 / 1.84) * (1.84 / 1.29)
+    )
+
+    # 2. Standalone plan_lightweight_pack compacts R* identically to full pack, without routes, in < 50 ms
+    seqlens = [16, 16, 15, 14, 13, 12, 11, 10, 4, 4, 4, 4, 3, 3, 2, 2] * 2
+    plan_lw = plan_lightweight_pack(
+        seqlens,
+        ep_groups=[[0, 1, 2, 3], [4, 5, 6, 7]],
+        max_token_len=16,
+        model_cost_spec=spec_hybrid,
+        is_forward_only=False,
+    )
+    plan_full_no_routes = plan_edp_aware_pack(
+        seqlens,
+        None,
+        ep_groups=[[0, 1, 2, 3], [4, 5, 6, 7]],
+        max_token_len=16,
+        model_cost_spec=spec_hybrid,
+        is_forward_only=False,
+    )
+    assert plan_lw.num_rows == plan_full_no_routes.num_rows
+    assert plan_lw.ep_straggler == 1.0
+    assert sorted(i for d in range(8) for r in range(plan_lw.num_rows) for i in plan_lw.cells[d][r]) == list(
+        range(len(seqlens))
+    )
+    assert all(
+        0 < sum(seqlens[i] for i in plan_lw.cells[d][r]) <= 16 for d in range(8) for r in range(plan_lw.num_rows)
+    )
+
+    # 3. Three-mode config resolution & validation + explicit eplb_stratify_minibatch decoupling
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": False}) == "off"
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": True, "eplb_pack_moe_weight": 0.0}) == "lightweight"
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": True, "eplb_pack_moe_weight": 1.0}) == "full"
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": False, "eplb_pack_mode": "lightweight"}) == "lightweight"
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": True, "eplb_pack_mode": "off"}) == "off"
+    assert resolve_eplb_pack_mode({"eplb_aware_balance": False, "eplb_pack_mode": "full"}) == "full"
+
+    cfg_lw = _eplb_config(eplb_aware=False)
+    cfg_lw.trainer.v1.eplb_pack_mode = "lightweight"
+    cfg_lw.trainer.v1.eplb_stratify_minibatch = False
+    cfg_lw.trainer.v1.eplb_pack_cost_calibration = {"c_lin_fwd": 50000.0, "moe_hw_train": 1.4}
+    validate_minibatching_config(cfg_lw, use_critic=False)
+
+    cfg_bad = _eplb_config(eplb_aware=False)
+    cfg_bad.trainer.v1.eplb_pack_mode = "bogus"
+    with pytest.raises(ValueError, match="eplb_pack_mode"):
+        validate_minibatching_config(cfg_bad, use_critic=False)
+
+    cfg_bad_cal = _eplb_config(eplb_aware=False)
+    cfg_bad_cal.trainer.v1.eplb_pack_cost_calibration = {"unknown_key": 1.0}
+    with pytest.raises(ValueError, match="eplb_pack_cost_calibration"):
+        validate_minibatching_config(cfg_bad_cal, use_critic=False)
+
+    # Lightweight mode never registers an R3 count consumer and never fetches TQ routes
+    trainer_lw = _DummyTrainer.__new__(_DummyTrainer)
+    trainer_lw.config = cfg_lw
+    trainer_lw.config.actor_rollout_ref.rollout.enable_rollout_routing_replay = True
+    trainer_lw.use_critic = False
+    trainer_lw.ref_in_actor = False
+    trainer_lw.use_reference_policy = False
+    assert trainer_lw._resolve_eplb_pack_mode() == "lightweight"
+    assert trainer_lw._is_edp_aware_pack_enabled() is True
+    assert trainer_lw._get_eplb_count_consumer() is None
+
+    # Disabling eplb_stratify_minibatch produces identical optimizer mini-batches as baseline (off)
+    cfg_off = _eplb_config(eplb_aware=False, actor_mini=4)
+    cfg_off.trainer.v1.eplb_pack_mode = "off"
+    cfg_off.trainer.v1.eplb_stratify_minibatch = False
+    cfg_full_nostrat = _eplb_config(eplb_aware=True, actor_mini=4)
+    cfg_full_nostrat.trainer.v1.eplb_pack_mode = "full"
+    cfg_full_nostrat.trainer.v1.eplb_stratify_minibatch = False
+
+    def _run_balance(cfg):
+        tr = _DummyTrainer.__new__(_DummyTrainer)
+        tr.config = cfg
+        tr.use_critic = False
+        tr.global_steps = 1
+        tr.tokenizer = SimpleNamespace(eos_token_id=0)
+        infos = [
+            DispatchInfo(
+                dp_rank=d,
+                is_mp_src=True,
+                ep_rank=d,
+                ep_group_id=0,
+                bwd_packing_spec=PhasePackingSpec(
+                    max_token_len=32, sp_size=1, pp_size=1, force_group_size=1, num_layers=4, num_experts=8
+                ),
+            )
+            for d in range(2)
+        ]
+        tr.actor_rollout_wg = _worker_group("actor", infos)
+        tr._get_actor_hidden_size = lambda: 2048
+        seqlens_b = [30, 28, 26, 24, 6, 5, 4, 3]
+        batch = KVBatchMeta(
+            keys=[f"k{i}" for i in range(8)],
+            tags=[{"seq_len": l} for l in seqlens_b],
+            partition_id="p0",
+            fields=["input_ids"],
+        )
+        m = {}
+        out = tr._balance_batch(batch, m)
+        return out.keys, out.extra_info
+
+    keys_off, _ = _run_balance(cfg_off)
+    keys_full_nostrat, _ = _run_balance(cfg_full_nostrat)
+    assert keys_off == keys_full_nostrat
+

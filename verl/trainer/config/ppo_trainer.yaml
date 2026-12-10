@@ -283,6 +283,20 @@ trainer:
     # gracefully falls back to dense-only balancing otherwise.
     eplb_aware_balance: false
 
+    # Explicit packing mode: "auto" (legacy eplb_aware_balance + moe_weight semantics),
+    # "off" (verl main baseline), "lightweight" (fast length-only row compaction without R3 routes),
+    # or "full" (complete EDP-aware scheduling with R3 expert counts).
+    eplb_pack_mode: auto
+
+    # Cross-mini-batch length stratification in _balance_batch:
+    # null (legacy auto: enabled when EDPAwarePack is active), false (strictly preserve baseline
+    # optimizer mini-batch membership for apples-to-apples comparisons), or true.
+    eplb_stratify_minibatch: null
+
+    # Optional hardware-calibrated cost overrides (dict with optional keys:
+    # c_lin_fwd, c_lin_train, moe_hw_fwd, moe_hw_train).
+    eplb_pack_cost_calibration: null
+
     # Trainer-side EPLB granularity: "static", "step", or "micro_step".
     # EDPAwarePack is disabled when this is "micro_step".
     eplb_trainer_mode: static

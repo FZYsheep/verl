@@ -1035,6 +1035,9 @@ trainer:
   v1:
     mini_batch_mode: fixed_trajectory
     eplb_aware_balance: false
+    eplb_pack_mode: auto
+    eplb_stratify_minibatch: null
+    eplb_pack_cost_calibration: null
     eplb_trainer_mode: static
     eplb_pack_num_seeds: 2
     eplb_pack_refine_passes: 2

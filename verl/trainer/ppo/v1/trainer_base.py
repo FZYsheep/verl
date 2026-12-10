@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -72,6 +73,7 @@ from verl.trainer.ppo.utils import (
     need_critic,
     need_reference_policy,
     need_teacher_policy,
+    resolve_eplb_pack_mode,
 )
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.streaming_dataloader import (
@@ -102,6 +104,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.edp_aware_packing import (
     log_edp_aware_pack_metrics,
     plan_edp_aware_pack,
+    plan_lightweight_pack,
     resolve_sync_groups_from_ids,
 )
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -1719,13 +1722,26 @@ class PPOTrainer(ABC):
             warned.add(key)
             logger.warning(message)
 
+    def _resolve_eplb_pack_mode(self) -> str:
+        """Resolve effective packing mode: ``'off'``, ``'lightweight'``, or ``'full'``."""
+        v1_cfg = self.config.trainer.get("v1") or {}
+        mode = resolve_eplb_pack_mode(v1_cfg)
+        if mode == "off":
+            return "off"
+        if v1_cfg.get("eplb_trainer_mode", "static") == "micro_step":
+            self._warn_eplb_balance_once(
+                "micro_step_eplb_disables_edp_pack",
+                "Disabling EDPAwarePack because trainer.v1.eplb_trainer_mode='micro_step'.",
+            )
+            return "off"
+        return mode
+
     def _get_eplb_count_consumer(self) -> EplbCountConsumer | None:
         """Advertise a writer only for an initialized, compatible actor mesh and a consuming phase."""
         v1 = self.config.trainer.get("v1") or {}
         if (
-            not v1.get("eplb_aware_balance")
+            resolve_eplb_pack_mode(v1) != "full"
             or v1.get("eplb_trainer_mode", "static") == "micro_step"
-            or v1.get("eplb_pack_moe_weight", 1.0) <= 0
             or self.config.trainer.get("val_only", False)
             or not self.config.actor_rollout_ref.rollout.get("enable_rollout_routing_replay")
         ):
@@ -1927,17 +1943,8 @@ class PPOTrainer(ABC):
         return specs[0] if all(s == specs[0] for s in specs[1:]) else None
 
     def _is_edp_aware_pack_enabled(self) -> bool:
-        """Whether unified dual-granularity ``EDPAwarePack`` is active."""
-        v1_cfg = self.config.trainer.get("v1") or {}
-        if not bool(v1_cfg.get("eplb_aware_balance", False)):
-            return False
-        if v1_cfg.get("eplb_trainer_mode", "static") == "micro_step":
-            self._warn_eplb_balance_once(
-                "micro_step_eplb_disables_edp_pack",
-                "Disabling EDPAwarePack because trainer.v1.eplb_trainer_mode='micro_step'.",
-            )
-            return False
-        return True
+        """Whether unified dual-granularity ``EDPAwarePack`` (lightweight or full) is active."""
+        return self._resolve_eplb_pack_mode() != "off"
 
     def _build_edp_aware_phase_batch(
         self,
@@ -2015,12 +2022,27 @@ class PPOTrainer(ABC):
         sync_groups = self._get_worker_sync_groups(worker_group, mesh_name, ep_groups, is_forward_only=is_fwd)
 
         v1_cfg = self.config.trainer.get("v1") or {}
+        pack_mode = self._resolve_eplb_pack_mode()
+        is_lightweight = pack_mode == "lightweight"
         trainer_mode = str(v1_cfg.get("eplb_trainer_mode", "static"))
         static_ep = ep_size if (trainer_mode == "static" and ep_size is not None and ep_size > 1) else None
         num_seeds = int(v1_cfg.get("eplb_pack_num_seeds", 2))
         refine_passes = int(v1_cfg.get("eplb_pack_refine_passes", 2))
         moe_weight = float(v1_cfg.get("eplb_pack_moe_weight", 1.0))
-        layers = spec.replay_layers() if mesh_name == "actor" and ep_size and moe_weight > 0 else None
+        model_cost_spec = spec.model_cost_spec
+        cal_cfg = v1_cfg.get("eplb_pack_cost_calibration", None)
+        if model_cost_spec is not None and cal_cfg:
+            model_cost_spec = model_cost_spec.with_calibration(
+                c_lin_fwd=cal_cfg.get("c_lin_fwd", None),
+                c_lin_train=cal_cfg.get("c_lin_train", None),
+                moe_hw_fwd=cal_cfg.get("moe_hw_fwd", None),
+                moe_hw_train=cal_cfg.get("moe_hw_train", None),
+            )
+        layers = (
+            spec.replay_layers()
+            if (not is_lightweight and mesh_name == "actor" and ep_size and moe_weight > 0)
+            else None
+        )
         stage_splits = None
         if layers is not None and spec.pp_layer_splits is not None:
             # The wire format uses absolute decoder IDs; the planner indexes the
@@ -2041,6 +2063,8 @@ class PPOTrainer(ABC):
         dp_local_prepacked_mbs: list[list[list[int]]] = [[] for _ in range(dp_size)]
         window_plans = []
         update_lengths, update_offsets = [], []
+        total_route_fetch_ms = 0.0
+        windows_with_routes = 0
 
         for w_idx, global_idxs in enumerate(window_indices):
             w_seqlens = [all_seqlens[i] for i in global_idxs]
@@ -2053,41 +2077,60 @@ class PPOTrainer(ABC):
                     partition_id=batch.partition_id,
                     fields=batch.fields,
                 )
+                t_fetch = time.perf_counter()
                 w_counts = self._fetch_eplb_expert_counts(
                     window,
                     num_layers=spec.num_layers,
                     num_experts=spec.num_experts,
                     routed_layer_ids=layers if len(layers) != spec.num_layers else None,
                 )
-                if w_counts is not None and len(layers) != spec.num_layers:
-                    w_counts = w_counts[:, list(layers), :]
-                    if placement is not None and placement.size(0) == spec.num_layers:
-                        placement = placement[list(layers)]
+                total_route_fetch_ms += (time.perf_counter() - t_fetch) * 1000.0
+                if w_counts is not None:
+                    windows_with_routes += 1
+                    if len(layers) != spec.num_layers:
+                        w_counts = w_counts[:, list(layers), :]
+                        if placement is not None and placement.size(0) == spec.num_layers:
+                            placement = placement[list(layers)]
             try:
-                plan = plan_edp_aware_pack(
-                    w_seqlens,
-                    w_counts,
-                    ep_groups,
-                    sync_groups=sync_groups,
-                    max_token_len=spec.max_token_len,
-                    num_layers=spec.num_layers,
-                    model_cost_spec=spec.model_cost_spec,
-                    cp_size=spec.sp_size,
-                    pp_size=spec.pp_size,
-                    vpp_group_size=spec.vpp_group_size,
-                    pp_layer_splits=stage_splits if w_counts is not None else None,
-                    static_ep_size=static_ep,
-                    expert_placement=placement,
-                    num_batches_divided_by=spec.num_batches_divided_by,
-                    min_num_micro_batch=spec.min_num_micro_batch,
-                    moe_weight_scale=moe_weight,
-                    is_forward_only=is_fwd,
-                    dp_local_ep_ranks=dp_local_ep_ranks,
-                    num_seeds=num_seeds,
-                    max_refine_passes=refine_passes,
-                    balance_row_order=True,
-                    seed=42 + w_idx,
-                )
+                if is_lightweight:
+                    plan = plan_lightweight_pack(
+                        w_seqlens,
+                        ep_groups,
+                        sync_groups=sync_groups,
+                        max_token_len=spec.max_token_len,
+                        model_cost_spec=model_cost_spec,
+                        pp_size=spec.pp_size,
+                        vpp_group_size=spec.vpp_group_size,
+                        num_batches_divided_by=spec.num_batches_divided_by,
+                        min_num_micro_batch=spec.min_num_micro_batch,
+                        is_forward_only=is_fwd,
+                        balance_row_order=True,
+                    )
+                else:
+                    plan = plan_edp_aware_pack(
+                        w_seqlens,
+                        w_counts,
+                        ep_groups,
+                        sync_groups=sync_groups,
+                        max_token_len=spec.max_token_len,
+                        num_layers=spec.num_layers,
+                        model_cost_spec=model_cost_spec,
+                        cp_size=spec.sp_size,
+                        pp_size=spec.pp_size,
+                        vpp_group_size=spec.vpp_group_size,
+                        pp_layer_splits=stage_splits if w_counts is not None else None,
+                        static_ep_size=static_ep,
+                        expert_placement=placement,
+                        num_batches_divided_by=spec.num_batches_divided_by,
+                        min_num_micro_batch=spec.min_num_micro_batch,
+                        moe_weight_scale=moe_weight,
+                        is_forward_only=is_fwd,
+                        dp_local_ep_ranks=dp_local_ep_ranks,
+                        num_seeds=num_seeds,
+                        max_refine_passes=refine_passes,
+                        balance_row_order=True,
+                        seed=42 + w_idx,
+                    )
                 spec.validate_cells(plan.cells, plan.num_rows, w_seqlens, dp_size)
             except ValueError as exc:
                 return fallback(exc)
@@ -2159,6 +2202,9 @@ class PPOTrainer(ABC):
                 agg[k].append(v)
         for k, vals in agg.items():
             metrics[k] = sum(vals) if k.endswith("/plan_ms") else sum(vals) / len(vals)
+        metrics[f"{logging_prefix}/route_fetch_ms"] = float(total_route_fetch_ms)
+        metrics[f"{logging_prefix}/route_hit_ratio"] = float(windows_with_routes) / float(max(1, len(window_plans)))
+        metrics[f"{logging_prefix}/pack_mode_id"] = 1.0 if is_lightweight else 2.0
 
         return phase_batch
 
@@ -2194,7 +2240,12 @@ class PPOTrainer(ABC):
             if self._is_edp_aware_pack_enabled()
             else None
         )
-        stratify = actor_pack is not None and actor_pack.force_group_size == 1
+        v1_cfg = self.config.trainer.get("v1") or {}
+        stratify_cfg = v1_cfg.get("eplb_stratify_minibatch", None)
+        if stratify_cfg is None:
+            stratify = actor_pack is not None and actor_pack.force_group_size == 1
+        else:
+            stratify = bool(stratify_cfg) and actor_pack is not None and actor_pack.force_group_size == 1
 
         if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
             mini_batch_sizes = [self._get_model_mini_batch_size(model) for model in self._get_active_model_configs()]
