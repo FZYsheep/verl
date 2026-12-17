@@ -1003,8 +1003,7 @@ class AgentLoopWorker:
         # ``<|media_pad|>``, GLM-4.6V ``<|image|>``), ``skip_special_tokens=True``
         # will not strip them, and re-feeding the already-expanded text to the
         # processor triggers a double-expansion error. Collapsing at the token-id
-        # level (using the processor-resolved placeholder ids) is model-agnostic
-        # and leaves the well-behaved (special-token) placeholders untouched.
+        # level (using the processor-resolved placeholder ids) is model-agnostic.
         image_token_id = get_processor_token_id(self.processor, "image")
         video_token_id = get_processor_token_id(self.processor, "video")
         collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
@@ -1014,7 +1013,17 @@ class AgentLoopWorker:
                 continue
             collapsed_ids.append(token_id)
             prev_id = token_id
-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        # Strip padding/chat control tokens, but keep the media placeholders
+        # required by processor validation and re-expansion.
+        media_token_ids = {
+            token_id
+            for token_id in (image_token_id, video_token_id, get_processor_token_id(self.processor, "audio"))
+            if token_id is not None
+        }
+        skip_token_ids = set(self.tokenizer.all_special_ids) - media_token_ids
+        current_text = self.tokenizer.decode(
+            [token_id for token_id in collapsed_ids if token_id not in skip_token_ids], skip_special_tokens=False
+        )
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
