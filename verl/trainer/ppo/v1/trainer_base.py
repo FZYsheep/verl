@@ -1833,6 +1833,25 @@ class PPOTrainer(ABC):
 
         return dp_ordered_global_indices, extra_info
 
+    @staticmethod
+    def _record_mini_batch_sizes(
+        metrics: dict[str, Any],
+        mesh_name: str,
+        keys: list[str],
+        windows: list[list[int]],
+        real_sizes: list[int],
+        epochs: int,
+    ) -> None:
+        """Record each controller-owned optimizer window using CPU metadata only."""
+        for mini_batch_index, (window, real_size) in enumerate(zip(windows, real_sizes, strict=True)):
+            source_samples = len({keys[i].rsplit("_", 2)[0] for i in window[:real_size]})
+            for epoch in range(epochs):
+                prefix = f"mini_batch/{mesh_name}/epoch_{epoch}/batch_{mini_batch_index}"
+                metrics[f"{prefix}/num_source_samples"] = source_samples
+                metrics[f"{prefix}/num_real_trajectories"] = real_size
+                metrics[f"{prefix}/num_padding_trajectories"] = len(window) - real_size
+                metrics[f"{prefix}/num_dispatched_trajectories"] = len(window)
+
     @contextmanager
     def _planned_batch(
         self,
@@ -1937,6 +1956,7 @@ class PPOTrainer(ABC):
             metadata["global_mini_batch_padding_counts"] = [
                 len(w) - n for w, n in zip(windows, real_sizes, strict=True)
             ]
+            self._record_mini_batch_sizes(metrics, mesh_name, batch.keys, windows, real_sizes, model_config.ppo_epochs)
         if mesh_name == "actor" and is_update:
             metrics.update(log_seqlen_unbalance(lengths, partitions, prefix="global_seqlen"))
 

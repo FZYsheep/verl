@@ -276,6 +276,44 @@ def test_fixed_sample_preserves_multi_output_uid_minibatches(stub_padding):
             ] == expected
 
 
+@pytest.mark.parametrize("prepack", [False, True])
+@pytest.mark.parametrize("epochs", [1, 2])
+def test_every_mini_batch_size_is_logged_without_merging_windows(prepack, epochs, stub_padding):
+    trainer = _trainer(_minibatching_config(epochs=epochs))
+    spec = PackingSpec(max_token_len=1024) if prepack else None
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, spec)
+    output_counts = {"p0": 2, "p1": 1, "p2": 3, "p3": 2, "p4": 1}
+    keys = [f"{uid}_0_{index}" for uid, count in output_counts.items() for index in range(count)]
+    batch = _batch(keys)
+    metrics = {}
+    with trainer._planned_batch(
+        batch,
+        worker_group=trainer.actor_rollout_wg,
+        mesh_name="actor",
+        model_config=trainer.config.actor_rollout_ref.actor,
+        metrics=metrics,
+        logging_prefix="actor",
+        extra_info={},
+    ) as view:
+        assert view.extra_info["global_mini_batch_sizes"] == [8, 2]
+        assert view.extra_info["global_mini_batch_padding_counts"] == [0, 1]
+    sizes = {key: value for key, value in metrics.items() if key.startswith("mini_batch/")}
+    expected = {}
+    for epoch in range(epochs):
+        for index, samples, real, padding in ((0, 4, 8, 0), (1, 1, 1, 1)):
+            prefix = f"mini_batch/actor/epoch_{epoch}/batch_{index}"
+            expected.update(
+                {
+                    f"{prefix}/num_source_samples": samples,
+                    f"{prefix}/num_real_trajectories": real,
+                    f"{prefix}/num_padding_trajectories": padding,
+                    f"{prefix}/num_dispatched_trajectories": real + padding,
+                }
+            )
+    assert sizes == expected
+    assert batch.keys == keys and batch.extra_info == {}
+
+
 def test_prepacked_fixed_sample_needs_no_dp_multiple(stub_padding):
     trainer = _trainer(_minibatching_config())
     trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, PackingSpec(max_token_len=1024))
